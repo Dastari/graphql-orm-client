@@ -245,9 +245,9 @@ function withStartedProbe(schema: GraphQLSchema | null, fieldName: string, query
             : [
                 ...(sel.arguments ?? []),
                 {
-                  kind: Kind.ARGUMENT as const,
-                  name: { kind: Kind.NAME as const, value: startedArg.name },
-                  value: { kind: Kind.BOOLEAN as const, value: true },
+                  kind: Kind.ARGUMENT,
+                  name: { kind: Kind.NAME, value: startedArg.name },
+                  value: { kind: Kind.BOOLEAN, value: true },
                 },
               ],
           selectionSet: hasField
@@ -256,7 +256,7 @@ function withStartedProbe(schema: GraphQLSchema | null, fieldName: string, query
                 ...sel.selectionSet,
                 selections: [
                   ...sel.selectionSet.selections,
-                  { kind: Kind.FIELD as const, name: { kind: Kind.NAME as const, value: startedField.name } },
+                  { kind: Kind.FIELD, name: { kind: Kind.NAME, value: startedField.name } },
                 ],
               },
         }
