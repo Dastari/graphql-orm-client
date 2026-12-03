@@ -194,8 +194,10 @@ export function graphqlWsSubscribe(
         }, 0)
       }
     }
+    // graphql-ws validates that `query` is a string; graphql-orm-router treats `""` as absent and resolves `documentId`/APQ.
+    const payload = operationPayload(request, options?.persisted)
     const dispose = ws.subscribe(
-      operationPayload(request, options?.persisted),
+      options?.persisted ? { query: "", ...payload } : payload,
       {
         next: (value: GraphQLResponse) => sink.next(value),
         error: (error) => {

@@ -141,18 +141,17 @@ describe("graphqlWsSubscribe", () => {
 
     const docSub = graphqlWsSubscribe(ws, { persisted: "documentId" })
     docSub({ ...request, kind: "subscription" }, sink)
-    expect(payloads[0]).toEqual({ operationName: "WidgetPage", documentId: "h", variables: { Id: "d1" } })
-    expect("query" in (payloads[0] as object)).toBe(false)
+    expect(payloads[0]).toEqual({ operationName: "WidgetPage", query: "", documentId: "h", variables: { Id: "d1" } })
 
     const seen: string[] = []
     const transport = graphqlWsTransport(ws, { persisted: "apq", onInterpretation: (fp) => seen.push(fp) })
     transport.subscribe({ ...request, kind: "subscription" }, sink)
     expect(payloads[1]).toEqual({
       operationName: "WidgetPage",
+      query: "",
       variables: { Id: "d1" },
       extensions: { persistedQuery: { version: 1, sha256Hash: "h" } },
     })
-    expect("query" in (payloads[1] as object)).toBe(false)
 
     emit("connected", {}, { graphqlOrmInterpretation: "ws-fp-1" }, false)
     emit("connected", {}, { graphqlOrmInterpretation: "" }, true)
