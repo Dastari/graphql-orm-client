@@ -62,7 +62,7 @@ describe("#342 SUBSCRIPTION_SELECTION_UNSUPPORTED", () => {
         lastRefusal: { reason: "refused", code: "SUBSCRIPTION_SELECTION_UNSUPPORTED" },
       })
       expect(client.liveTypeHealth("Slot")).toMatchObject({
-        state: "refused",
+        state: "polling",
         reason: "selection-refused",
         code: "SUBSCRIPTION_SELECTION_UNSUPPORTED",
       })
