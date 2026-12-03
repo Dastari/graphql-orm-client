@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.14 (2026-12-03)
+
+Install from the GitHub release archive:
+`pnpm add https://github.com/Dastari/graphql-orm-client/releases/download/v0.1.0-alpha.14/graphql-orm-client-0.1.0-alpha.14.tgz`.
+
+This is the final feature alpha before stabilizing for `0.1.0-beta.1`. Most additions are opt-in and require no migration; regenerate (`graphql-orm-client generate`) to pick up conditional selections, duplicate-link merging, graphql 17 list-printing parity, and new `graphql-orm` 0.171–0.261 stream fields where the schema exposes them. In short:
+
+- **Build & CLI:** `documents` entries that use globs or don't exist at all now fail instead of writing an empty module (`#108`). `@skip` and `@include` now evaluate by default (`conditionalDirectives: "reject"` restores the build error; `"legacy"` is deprecated and warns).
+- **Types:** `ClassifiedError` gains `readonly reason: string | null` (test doubles constructing `ClassifiedError` literals directly need `reason: null`).
+- **Tests:** `createTestClock().store` now carries `now` (`store: { ...clock.store, now: Date.now }` restores wall-clock expiry).
+- **Deprecations:** See the [pre-1.0 deprecation schedule](docs/design.md#pre-10-deprecation-schedule) for legacy shims planned for removal in `0.1.0-beta.x`.
 
 ### Added: persisted documents manifest and persisted wire modes
 
@@ -13,7 +23,8 @@ and `@batch` relation queries. `graphql-orm-client generate --check` checks both
 
 At run time, `createHttpNetwork`, `graphqlWsSubscribe`, and `graphqlWsTransport` accept `persisted: "documentId" | "apq"`
 (`PersistedDocumentMode`): `"documentId"` sends `{ documentId: request.hash }` instead of `query`, and `"apq"` sends
-`{ extensions: { persistedQuery: { version: 1, sha256Hash: request.hash } } }`. Omit `persisted` to keep sending full
+`{ extensions: { persistedQuery: { version: 1, sha256Hash: request.hash } } }` (over `graphql-ws`, payloads include `query: ""`
+for `graphql-ws` validation, which `graphql-orm-router` treats as absent). Omit `persisted` to keep sending full
 operation text. No migration needed.
 
 ### Added: `clientMetadata` (`GraphqlClientMetadata` v1) support
@@ -90,7 +101,7 @@ Regenerate to pick up the new stream fields on schemas that expose them; existin
 
 ### Changed: source maps, inspector hardening, conformance matrix, and pre-1.0 deprecation schedule
 
-- Published `dist/` builds now emit `.js.map` and `.d.ts.map` source maps for debugging.
+- Published `dist/` builds now emit `.js.map` source maps with inline TypeScript sources (`inlineSources: true`) for debugging.
 - Hardened `graphql-orm-client/inspector` internal boundary detachment when multiple wrappers or disposal occur.
 - Real-router conformance (`pnpm conformance`) now runs `graphql-orm-v0.261.0` (router `0.23.0`) in the matrix and adds
   real-router coverage for batched `nodes` refetch (`R42`), `4401` WebSocket auth close recovery (`#73`), and

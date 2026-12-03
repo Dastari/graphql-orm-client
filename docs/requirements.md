@@ -356,7 +356,7 @@ delivery is never the only path to correct data.
 *Acceptance:* with one minute for a type, on the test clock, a `store-or-network` read within a minute of the last write
 sends no request and one after a minute sends one; a type with no setting is unchanged; an event's write restarts the
 age.
-*Built after 0.1.0-alpha.13:* `installFreshness(client, { staleMs })` from its own entry point,
+*Built in 0.1.0-alpha.14:* `installFreshness(client, { staleMs })` from its own entry point,
 `graphql-orm-client/freshness`, so the main bundle carries only the calls into it. A response, a re-read or an event that
 the store accepts restarts a record's age only when it wrote every field the store holds for the record; a partial write, an
 optimistic write, a write refused as older, and a restore don't. A list (a record without a key that holds one) able to
