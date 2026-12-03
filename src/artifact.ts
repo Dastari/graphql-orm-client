@@ -255,6 +255,16 @@ export interface LiveArtifact {
    * a `DELETED` event always removes the record.
    */
   readonly changeKindField?: string
+  /** The payload field holding a single-key deleted record id (`key_only_deletes`). */
+  readonly idField?: string
+  /** The payload field holding a composite-key deleted record key object (`key_only_deletes`). */
+  readonly keyField?: string
+  /** The payload field carrying the stream-started signal (`changed_started`). */
+  readonly startedField?: string
+  /** The subscription argument name carrying the replay resume cursor (`changed_replay`). */
+  readonly afterArg?: string
+  /** The payload field carrying the replay cursor (`changed_replay`). */
+  readonly cursorField?: string
   /** The argument and variable name for keys (`Keys` or `Key`); null when unkeyed. */
   readonly keyArgument: string | null
   /** The key fields in primary-key order; composite keys are sent as input objects. */

@@ -15,8 +15,9 @@ import {
   type SelectionSetNode,
 } from "graphql"
 import type { FragmentArtifact, LiveArtifact, OperationArtifact, Selection } from "../artifact.js"
+import { batchForeignKey } from "./batch.js"
 import { declaredArguments } from "./fragment-arguments.js"
-import { changedStreamOf, keyFieldsOf, keylessCause, pollReason, versionFieldOf } from "./schema-info.js"
+import { changedStreamOf, clientMetadataIndex, keyFieldsOf, keylessCause, pollReason, versionFieldOf } from "./schema-info.js"
 import { conditionOf, localsOf, never } from "./selections.js"
 import {
   CompileError,
@@ -68,6 +69,7 @@ export function compileLive(
     }
     byType.set(type.name, [...(byType.get(type.name) ?? []), fragment.name])
   }
+  const meta = clientMetadataIndex(options.clientMetadata)
   const live: Record<string, LiveArtifact> = {}
   for (const [typename, names] of [...byType].sort(([a], [b]) => (a < b ? -1 : 1))) {
     const stream = changedStreamOf(schema, typename, options)
@@ -76,7 +78,7 @@ export function compileLive(
       liveUnavailable.push(typename)
       continue
     }
-    const { fieldName, entity, action, changeKind, arg, mode } = stream
+    const { fieldName, entity, action, changeKind, idField, keyField, started, replay, arg, mode } = stream
     if (options.liveSelection === "as-written") {
       const withArguments = names.filter((name) => declaredArguments(fragmentNodes.get(name)!))
       if (withArguments.length) throw new CompileError(withArguments.map((name) =>
@@ -90,10 +92,31 @@ export function compileLive(
       if (problems.length) throw new CompileError(problems)
     }
     const operationName = `Live${typename}`
-    const variables = arg ? `($${arg.name}: ${String(arg.type)})` : ""
-    const argumentUse = arg ? `(${arg.name}: $${arg.name})` : ""
+    const varDecls: string[] = []
+    const argUses: string[] = []
+    if (arg) {
+      varDecls.push(`$${arg.name}: ${String(arg.type)}`)
+      argUses.push(`${arg.name}: $${arg.name}`)
+    }
+    if (started) argUses.push(`${started.arg.name}: true`)
+    if (replay) {
+      varDecls.push(`$${replay.arg.name}: ${String(replay.arg.type)}`)
+      argUses.push(`${replay.arg.name}: $${replay.arg.name}`)
+    }
+    const variables = varDecls.length ? `(${varDecls.join(", ")})` : ""
+    const argumentUse = argUses.length ? `(${argUses.join(", ")})` : ""
+    const selectedIdField = keyFields.length === 1 && idField ? idField.name : undefined
+    const selectedKeyField = !selectedIdField && keyField && keyFields.every((k) => k in (getNamedType(keyField.type) as GraphQLObjectType).getFields())
+      ? keyField.name
+      : undefined
+    const eventFieldParts = [action.name]
+    if (changeKind) eventFieldParts.push(changeKind.name)
+    if (selectedIdField) eventFieldParts.push(selectedIdField)
+    else if (selectedKeyField) eventFieldParts.push(`${selectedKeyField} { ${keyFields.join(" ")} }`)
+    if (started) eventFieldParts.push(started.field.name)
+    if (replay) eventFieldParts.push(replay.field.name)
+    const eventFields = eventFieldParts.join(" ")
     const spreads = [...names].sort().map((name) => `...${name}`).join(" ")
-    const eventFields = changeKind ? `${action.name} ${changeKind.name}` : action.name
     const text = `subscription ${operationName}${variables} { ${fieldName}${argumentUse} { ${eventFields} ${entity.name} { ${spreads} } } }`
     const document: DocumentNode = {
       kind: Kind.DOCUMENT,
@@ -105,10 +128,12 @@ export function compileLive(
     if (options.liveSelection === "as-written") {
       operation = compileNested(schema, [document], options).operations[operationName]!
     } else {
-      const carried = new Set(keyFields)
+      const allowedList = meta.get(typename)?.changed_stream?.carried_fields
+      const allowed = allowedList ? new Set(allowedList) : undefined
+      const carried = new Set(allowed ? keyFields.filter((k) => allowed.has(k)) : keyFields)
       const type = schema.getType(typename) as GraphQLObjectType
       const version = versionFieldOf(type, options)
-      if (version) carried.add(version)
+      if (version && (!allowed || allowed.has(version))) carried.add(version)
       // A field a live fragment selects only under `@skip`/`@include` stays out of the stream: the stream has no variables to
       // evaluate the condition with. Its holders read it again with their own.
       const inspect = (set: SelectionSetNode, fragment: string, stack = new Set<string>(), conditional = false) => {
@@ -129,11 +154,17 @@ export function compileLive(
             const def = type.getFields()[name]
             const batch = selection.directives?.find(d => d.name.value === "batch")
             if (batch) {
-              const fk = batch.arguments?.find(a => a.name.value === "foreignKey")?.value
-              if (fk?.kind === Kind.STRING) carried.add(fk.value)
+              const fk = batchForeignKey(typename, selection, options)
+              if (fk) {
+                if (!allowed || allowed.has(fk)) carried.add(fk)
+                else {
+                  rereadFragments.push(fragment)
+                  options.onWarning?.(`Fragment ${fragment}: stream excludes ${typename}.${fk}`)
+                }
+              }
               continue
             }
-            const excluded = name === NODE_ID || !!selection.selectionSet || !!selection.arguments?.length || !!def?.args.length
+            const excluded = name === NODE_ID || !!selection.selectionSet || !!selection.arguments?.length || !!def?.args.length || (allowed !== undefined && !allowed.has(name))
             if (excluded) {
               if (name !== NODE_ID) rereadFragments.push(fragment)
               options.onWarning?.(`Fragment ${fragment}: stream excludes ${typename}.${name}`)
@@ -167,7 +198,7 @@ export function compileLive(
         const source = `subscription ${operationName}${variables} { ${fieldName}${argumentUse} { ${eventFields} ${entity.name} { ${fields.join(" ")} } } }`
         return compileNested(schema, [source], { ...options, streamProjection: true } as ProjectionOptions).operations[operationName]!
       }
-      operation = build([...carried])
+      operation = build(carried.size ? [...carried] : keyFields)
       thinOperation = build(keyFields)
     }
     live[typename] = {
@@ -177,6 +208,10 @@ export function compileLive(
       entityField: entity.name,
       actionField: action.name,
       ...(changeKind ? { changeKindField: changeKind.name } : {}),
+      ...(selectedIdField ? { idField: selectedIdField } : {}),
+      ...(selectedKeyField ? { keyField: selectedKeyField } : {}),
+      ...(started ? { startedField: started.field.name } : {}),
+      ...(replay ? { afterArg: replay.arg.name, cursorField: replay.field.name } : {}),
       keyArgument: arg?.name ?? null,
       keyFields,
       keyOptional: arg !== undefined && !isNonNullType(arg.type),
@@ -269,12 +304,14 @@ export function checkLivePolicies(
     if (level === "error") policyProblems.push(message)
     else (options.onWarning ?? console.warn)(message)
   }
+  const meta = clientMetadataIndex(options.clientMetadata)
   const notLive = [...fragmentNodes].filter(([name, node]) => {
     const fragment = fragments[name]
     if (!fragment || fragment.live || node.directives?.some((directive) => directive.name.value === "live")) return false
     const type = schema.getType(fragment.typeCondition)
     if (!type || !isObjectType(type) || !keyFieldsOf(schema, type.name, options)) return false
-    return !!schema.getSubscriptionType()?.getFields()[options.liveField?.(type.name) ?? `${type.name}Changed`]
+    const rootField = options.liveField?.(type.name) ?? meta.get(type.name)?.changed_stream?.root_field ?? `${type.name}Changed`
+    return !!schema.getSubscriptionType()?.getFields()[rootField]
   }).map(([name]) => name)
   if (notLive.length && level !== "off") {
     const message = `${notLive.length === 1 ? "Fragment" : "Fragments"} ${notLive.sort().join(", ")} won't update on screen: the type has a Changed stream, but the fragment isn't live. Mark it @live, or @live(enabled: false) if that's meant. [strict.fragmentNotLive]`

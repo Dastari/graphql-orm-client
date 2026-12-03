@@ -29,7 +29,7 @@ import type {
   Selection,
   SelectionCondition,
 } from "../artifact.js"
-import { batchSpec } from "./batch.js"
+import { batchForeignKey, batchSpec } from "./batch.js"
 import { declaredArguments, scopedName, spreadArguments, type SpreadArgument } from "./fragment-arguments.js"
 import { field, hasNodeId, isPlural, keyFieldsOf, pagedNames, possibleTypes, versionFieldOf } from "./schema-info.js"
 import {
@@ -383,9 +383,8 @@ export function augmentSelectionSet(
   const additions: FieldNode[] = []
   for (const node of selections) {
     if (node.kind !== Kind.FIELD) continue
-    const batch = node.directives?.find(d => d.name.value === "batch")
-    const fk = batch?.arguments?.find(a => a.name.value === "foreignKey")?.value
-    if (fk?.kind === Kind.STRING && !present.has(fk.value)) additions.push(field(fk.value))
+    const fk = batchForeignKey(parent.name, node, options)
+    if (fk && !present.has(fk)) additions.push(field(fk))
   }
   if (!present.has("__typename")) additions.push(field("__typename"))
   const { streamProjection, readSelection } = options as ProjectionOptions
@@ -396,7 +395,7 @@ export function augmentSelectionSet(
       const definition = parent.getFields()[lifetime.field]
       if (!definition || definition.args.length || !["String", "Int", "Float"].includes(getNamedType(definition.type).name))
         throw new CompileError([`Invalid lifetime field ${parent.name}.${lifetime.field}`])
-      if (!["unix-seconds", "rfc3339", "sqlite-utc"].includes(lifetime.format))
+      if (!["unix-seconds", "unix-milliseconds", "rfc3339", "sqlite-utc"].includes(lifetime.format))
         throw new CompileError([`Invalid lifetime format for ${parent.name}`])
       if (!present.has(lifetime.field)) additions.push(field(lifetime.field))
     }

@@ -10,6 +10,58 @@ import type { LifetimePolicy } from "../store/lifetime.js"
 /** Severity of a project policy diagnostic. */
 export type StrictLevel = "error" | "warn" | "off"
 
+/** Lifetime encoding declared by graphql-orm's `GraphqlClientMetadata` v1 (`#670`). */
+export type ClientMetadataLifetimeEncoding =
+  | "rfc3339_utc"
+  | "unix_seconds"
+  | "unix_milliseconds"
+  | "sqlite_utc_text"
+
+/** Stream capability metadata emitted per entity in `GraphqlClientMetadata` v1 (`#340`). */
+export interface ClientMetadataChangedStream {
+  readonly root_field: string
+  readonly carried_fields: readonly string[]
+  readonly identity_carried: boolean
+  readonly started_signal: boolean
+  readonly replay?: boolean | Readonly<Record<string, unknown>> | null
+}
+
+/** Lifetime policy metadata emitted per entity in `GraphqlClientMetadata` v1 (`#670`). */
+export interface ClientMetadataLifetime {
+  readonly field: string
+  readonly encoding: ClientMetadataLifetimeEncoding
+}
+
+/** Relationship batchability metadata emitted per entity in `GraphqlClientMetadata` v1 (`#672`). */
+export type ClientMetadataKeyMapping =
+  | {
+      readonly mode: "batchable"
+      readonly source_fields: readonly string[]
+      readonly target_fields: readonly string[]
+      readonly target_filterable: boolean
+    }
+  | { readonly mode: "not_batchable"; readonly reason?: string }
+  | { readonly mode: "no_exposed_key" }
+
+export interface ClientMetadataRelationship {
+  readonly field_name: string
+  readonly target: string
+  readonly key_mapping: ClientMetadataKeyMapping
+}
+
+export interface ClientMetadataEntity {
+  readonly entity_name: string
+  readonly changed_stream?: ClientMetadataChangedStream | null
+  readonly lifetime?: ClientMetadataLifetime | null
+  readonly relationships?: readonly ClientMetadataRelationship[]
+}
+
+/** Opt-in `GraphqlClientMetadata` v1 document exported by graphql-orm. */
+export interface GraphqlClientMetadata {
+  readonly version: 1
+  readonly entities: readonly ClientMetadataEntity[]
+}
+
 export interface CompileOptions {
   /** Live fragments remain explicit by default. Default mode is opt-in, optionally by source path. */
   readonly live?: "explicit" | "default" | { readonly default: readonly string[] }
@@ -47,6 +99,11 @@ export interface CompileOptions {
   readonly keys?: Readonly<Record<string, readonly string[] | null>>
   /** Explicit expiry field and representation; no fields are inferred by name. */
   readonly lifetimes?: Readonly<Record<string, LifetimePolicy>>
+  /**
+   * Optional `GraphqlClientMetadata` v1 document(s) emitted by graphql-orm. Restricts live stream
+   * projections to `carried_fields`, populates default `lifetimes`, and validates/derives `@batch` relations.
+   */
+  readonly clientMetadata?: GraphqlClientMetadata | readonly GraphqlClientMetadata[]
   /**
    * The record-version field per type. A write carrying an older version never replaces a newer
    * stored record. Types not listed use graphql-orm's `RecordVersion` when they have it, and the

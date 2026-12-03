@@ -22,30 +22,35 @@ export function createBurstTracker(
   let started = 0
   const requests = new Map<string, object>()
   const totals = new Map<string, { count: number; at: number }>()
+  const config = options.burstRead
+  const disabled = config === false
+  const threshold = Math.max(1, (config ? config.events : undefined) ?? 32)
+  const settleMs = Math.max(1, (config ? config.settleMs : undefined) ?? 500)
+  const maxWaitMs = Math.max(1, (config ? config.maxWaitMs : undefined) ?? 10000)
 
-  const clear = () => {
+  const maxLast = () => Math.max(...[...entries.values()].map((e) => e.last))
+  const stop = () => {
     if (timer !== null) cancelTimer(options, timer)
     timer = null
+  }
+  const clear = () => {
+    stop()
     entries.clear()
   }
 
   const schedule = () => {
-    if (timer !== null) cancelTimer(options, timer)
-    timer = null
-    if (!entries.size || options.burstRead === false) return
-    const config = options.burstRead
-    const quietAt = Math.max(...[...entries.values()].map((entry) => entry.last)) + Math.max(1, config?.settleMs ?? 500)
-    const due = Math.min(quietAt, started + Math.max(1, config?.maxWaitMs ?? 10000))
+    stop()
+    if (!entries.size || disabled) return
+    const due = Math.min(maxLast() + settleMs, started + maxWaitMs)
     timer = afterDelay(
       options,
       () => {
         timer = null
-        const since = Math.max(...[...entries.values()].map((entry) => entry.last))
-        const types = [...entries].filter(([, entry]) => entry.count >= Math.max(1, config?.events ?? 32)).map(([type]) => type)
+        const since = maxLast()
+        const types = [...entries].filter(([, entry]) => entry.count >= threshold).map(([type]) => type)
         entries.clear()
         const affected = new Set<string>()
         for (const type of types) addHoldersOfType(affected, holders, lists, type)
-        // One callback per request, even if several types share that request.
         if (affected.size) {
           resync(
             affected,
@@ -55,8 +60,7 @@ export function createBurstTracker(
                 if (!lists.get(holder)?.includes(type) && !holders.get(holder)?.get(type)?.size) continue
                 if (requests.get(type) === request) continue
                 requests.set(type, request)
-                const previous = totals.get(type)
-                totals.set(type, { count: (previous?.count ?? 0) + 1, at: nowOf(options) })
+                totals.set(type, { count: (totals.get(type)?.count ?? 0) + 1, at: nowOf(options) })
               }
               onChange()
             },
@@ -74,14 +78,11 @@ export function createBurstTracker(
   }
 
   const note = (typename: string) => {
-    if (options.burstRead === false) return
-    const config = options.burstRead
+    if (disabled) return
     const at = nowOf(options)
     if (!entries.size) started = at
     const previous = entries.get(typename)
-    const count = previous && at - previous.last < (config?.settleMs ?? 500) ? previous.count + 1 : 1
-    // Once qualified, keep the type until the shared window drains.
-    const threshold = Math.max(1, config?.events ?? 32)
+    const count = previous && at - previous.last < settleMs ? previous.count + 1 : 1
     entries.set(typename, { count: previous && previous.count >= threshold ? Math.max(threshold, count) : count, last: at })
     schedule()
   }

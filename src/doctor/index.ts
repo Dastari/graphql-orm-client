@@ -3,7 +3,22 @@
  * each live stream briefly. What a router admits can't be known at build time, and it's the commonest cause
  * of data going stale with no sign. It runs introspection and subscriptions only: see `assertReadOnly`.
  */
-import { buildClientSchema, getIntrospectionQuery, Kind, parse, validate, type GraphQLSchema, type IntrospectionQuery, type SelectionNode } from "graphql"
+import {
+  buildClientSchema,
+  getIntrospectionQuery,
+  getNamedType,
+  isListType,
+  isNonNullType,
+  isObjectType,
+  Kind,
+  parse,
+  print,
+  validate,
+  visit,
+  type GraphQLSchema,
+  type IntrospectionQuery,
+  type SelectionNode,
+} from "graphql"
 import type { LiveArtifact } from "../artifact.js"
 import type { CompileResult } from "../compiler/compile.js"
 
@@ -183,7 +198,73 @@ function outcomeOfErrors(errors: ErrorList, serverMessages: boolean): Outcome {
   const withheld = text ? "; its message is withheld" : ""
   if (named !== null && INCONCLUSIVE_CODES.has(named))
     return { verdict: "unknown", code: named, detail: serverMessages ? text : `${INCONCLUSIVE_DESCRIPTIONS[named]}, which says nothing about admission${withheld}` }
+  if (named === "SUBSCRIPTION_SELECTION_UNSUPPORTED")
+    return { verdict: "refused", code: named, detail: serverMessages ? text : `the stream selection is unsupported by the server${withheld}` }
   return { verdict: "refused", code: shown, detail: serverMessages ? text : `the server refused the stream${withheld}` }
+}
+
+/**
+ * When the served schema's `Changed` subscription supports the `Started`/`started` admission signal (#341),
+ * ensure the probe query passes `Started: true` and selects `Started` so admission confirms immediately.
+ */
+function withStartedProbe(schema: GraphQLSchema | null, fieldName: string, query: string): string {
+  if (!schema) return query
+  const subField = schema.getSubscriptionType()?.getFields()[fieldName]
+  const payload = subField ? getNamedType(subField.type) : undefined
+  if (!subField || !payload || !isObjectType(payload)) return query
+  const startedArg = subField.args.find((candidate) =>
+    candidate.name.toLowerCase() === "started" &&
+    (!isNonNullType(candidate.type) || candidate.defaultValue !== undefined) &&
+    !isListType(isNonNullType(candidate.type) ? candidate.type.ofType : candidate.type) &&
+    getNamedType(candidate.type).name === "Boolean"
+  )
+  const startedField = Object.values(payload.getFields()).find((candidate) =>
+    candidate.name.toLowerCase() === "started" &&
+    candidate.args.length === 0 &&
+    !isListType(isNonNullType(candidate.type) ? candidate.type.ofType : candidate.type) &&
+    getNamedType(candidate.type).name === "Boolean"
+  )
+  if (!startedArg || !startedField) return query
+  const doc = parse(query)
+  let changed = false
+  const updated = visit(doc, {
+    OperationDefinition(op) {
+      if (op.operation !== "subscription") return undefined
+      const selections = op.selectionSet.selections.map((sel) => {
+        if (sel.kind !== Kind.FIELD || sel.name.value !== fieldName || !sel.selectionSet) return sel
+        const hasArg = (sel.arguments ?? []).some((arg) => arg.name.value === startedArg.name)
+        const hasField = sel.selectionSet.selections.some(
+          (child) => child.kind === Kind.FIELD && !child.alias && child.name.value === startedField.name
+        )
+        if (hasArg && hasField) return sel
+        changed = true
+        return {
+          ...sel,
+          arguments: hasArg
+            ? sel.arguments
+            : [
+                ...(sel.arguments ?? []),
+                {
+                  kind: Kind.ARGUMENT as const,
+                  name: { kind: Kind.NAME as const, value: startedArg.name },
+                  value: { kind: Kind.BOOLEAN as const, value: true },
+                },
+              ],
+          selectionSet: hasField
+            ? sel.selectionSet
+            : {
+                ...sel.selectionSet,
+                selections: [
+                  ...sel.selectionSet.selections,
+                  { kind: Kind.FIELD as const, name: { kind: Kind.NAME as const, value: startedField.name } },
+                ],
+              },
+        }
+      })
+      return { ...op, selectionSet: { ...op.selectionSet, selections } }
+    },
+  })
+  return changed ? print(updated) : query
 }
 
 interface Probe {
@@ -348,19 +429,20 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
       continue
     }
     const key = String(probes.length + 1)
-    probes.push({ key, name: artifact.operation.name, query: artifact.operation.text, variables })
+    probes.push({ key, name: artifact.operation.name, query: withStartedProbe(schema, artifact.field, artifact.operation.text), variables })
     pending.push({ artifact, key })
   }
   const outcomes = await probeStreams(probes, options)
   for (const { artifact, key } of pending) {
     let outcome = outcomes.get(key) ?? { verdict: "unknown" as const, code: null, detail: "not tested" }
-    if (outcome.verdict === "refused" && outcome.code === "INVALID_INPUT" && artifact.thinOperation) {
+    if (outcome.verdict === "refused" && (outcome.code === "INVALID_INPUT" || outcome.code === "SUBSCRIPTION_SELECTION_UNSUPPORTED") && artifact.thinOperation) {
+      const fullCode = outcome.code
       const operation = artifact.thinOperation
-      const thin = await probeStreams([{ key, name: operation.name, query: operation.text, variables: variablesFor(artifact)! }], options)
+      const thin = await probeStreams([{ key, name: operation.name, query: withStartedProbe(schema, artifact.field, operation.text), variables: variablesFor(artifact)! }], options)
       outcome = thin.get(key) ?? { verdict: "unknown", code: null, detail: "thin not tested" }
       if (outcome.verdict === "admitted" || outcome.verdict === "not-refused") outcome = {
         ...outcome, verdict: outcome.verdict === "admitted" ? "fallback-admitted" : "fallback-not-refused",
-        detail: `full refused INVALID_INPUT; thin: ${outcome.detail}`,
+        detail: `full refused ${fullCode}; thin: ${outcome.detail}`,
       }
     }
     reports.push({

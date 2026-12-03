@@ -7,7 +7,7 @@ import type { ActiveType, LiveOptions, Targets } from "./types.js"
 function orderings(fields: readonly string[]): readonly (readonly string[])[] {
   if (fields.length > 6) return []
   if (fields.length < 2) return [fields]
-  return fields.flatMap((field, index) => orderings([...fields.slice(0, index), ...fields.slice(index + 1)]).map((rest) => [field, ...rest]))
+  return fields.flatMap((field, index) => orderings(fields.filter((_, j) => j !== index)).map((rest) => [field, ...rest]))
 }
 
 /**
@@ -31,17 +31,15 @@ function keyValue(store: Store, artifact: LiveArtifact, id: string): unknown {
  */
 export function checkKeyIdentity(
   store: Store,
-  artifact: LiveArtifact,
+  { typename, keyFields, thinOperation }: LiveArtifact,
   id: string,
   keyOrder: Map<string, readonly string[]>,
   mismatched: Set<string>
 ): boolean {
-  const { typename, keyFields } = artifact
-  if (!artifact.thinOperation || mismatched.has(typename)) return false
-  const record = store.get(id)
+  const record = thinOperation && !mismatched.has(typename) ? store.get(id) : undefined
   if (!record) return false
   const parts = (fields: readonly string[]) => fields.map((field) => record.fields.get(field)) as KeyPart[]
-  if (parts(keyFields).some((part) => typeof part !== "string" && typeof part !== "number" && typeof part !== "boolean")) return false
+  if (parts(keyFields).some((part) => !["string", "number", "boolean"].includes(typeof part))) return false
   if (encodeNodeId(typename, parts(keyOrder.get(typename) ?? keyFields)) === id) return false
   const order = orderings(keyFields).find((fields) => encodeNodeId(typename, parts(fields)) === id)
   if (order) {
@@ -82,7 +80,7 @@ export function addHoldersOfType(
   lists: ReadonlyMap<string, readonly string[]>,
   typename: string
 ): Set<string> {
-  for (const holder of listHoldersOf(lists, typename)) into.add(holder)
+  for (const [holder, types] of lists) if (types.includes(typename)) into.add(holder)
   for (const [holder, targets] of holders) if (targets.get(typename)?.size) into.add(holder)
   return into
 }
@@ -102,28 +100,26 @@ export function planWantedStreams(
 ): Map<string, Record<string, unknown>> {
   const wanted = new Map<string, Record<string, unknown>>()
   active.overflow = 0
-  if (list) wanted.set("all", {})
-  else if (ids.length > 0) {
-    if (artifact.mode === "unkeyed" || (artifact.mode === "keys" && options.maxKeyedSubscriptions === 0 && artifact.keyOptional)) {
-      wanted.set("all", {})
-    } else if (artifact.mode === "key") {
-      const max = options.maxKeyedSubscriptions ?? 50
-      if (ids.length > max && artifact.keyOptional) {
-        wanted.set("all", {})
-      } else {
-        for (const id of ids.slice(0, max)) {
-          const value = keyValue(store, artifact, id)
-          if (value !== undefined) wanted.set(id, { [artifact.keyArgument!]: value })
-        }
-        active.overflow = Math.max(0, ids.length - max)
+  const maxKeyed = options.maxKeyedSubscriptions ?? 50
+  if (
+    list ||
+    (ids.length > 0 &&
+      (artifact.mode === "unkeyed" ||
+        (artifact.keyOptional && (artifact.mode === "keys" ? options.maxKeyedSubscriptions === 0 : ids.length > maxKeyed))))
+  ) {
+    wanted.set("all", {})
+  } else if (ids.length > 0) {
+    if (artifact.mode === "key") {
+      for (const id of ids.slice(0, maxKeyed)) {
+        const value = keyValue(store, artifact, id)
+        if (value !== undefined) wanted.set(id, { [artifact.keyArgument!]: value })
       }
+      active.overflow = Math.max(0, ids.length - maxKeyed)
     } else {
       const max = Math.max(1, options.maxKeys ?? 500)
       const remaining = new Set(ids)
       for (const chunk of active.chunks) {
-        for (const id of chunk) {
-          if (!remaining.delete(id)) chunk.delete(id)
-        }
+        for (const id of chunk) if (!remaining.delete(id)) chunk.delete(id)
       }
       for (const id of remaining) {
         let chunk = active.chunks.find((entry) => entry.size < max)
@@ -138,18 +134,12 @@ export function planWantedStreams(
       }
     }
   }
-  if (thin) {
-    for (const [key, variables] of [...wanted]) {
-      wanted.delete(key)
-      wanted.set(`thin:${key}`, variables)
-    }
-  }
-  return wanted
+  return thin ? new Map([...wanted].map(([key, variables]) => [`thin:${key}`, variables])) : wanted
 }
 
 /** The record ids covered by one planned stream key. */
 export function streamCoverage(artifact: LiveArtifact, active: ActiveType, ids: readonly string[], key: string): Set<string> {
-  const rawKey = key.replace(/^thin:/, "")
+  const rawKey = key.startsWith("thin:") ? key.slice(5) : key
   if (rawKey === "all") return new Set(ids)
   if (artifact.mode === "keys") return new Set(active.chunks.find((chunk) => rawKey === `keys:${[...chunk].sort().join(",")}`))
   return new Set([rawKey])

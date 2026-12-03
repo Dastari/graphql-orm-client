@@ -56,28 +56,44 @@ async function generateCommand(args) {
 
 /** Generate once and say what happened; throws a CliError for a failure. */
 async function generateOnce(args, { unchangedIsCurrent = false } = {}) {
-  const { config, base, schema, sources, files, out } = await loadProject(args)
+  const { config, base, schema, sources, files, out, manifestPath } = await loadProject(args)
   const snapshotPath = resolve(base, config.schema)
   const tracked = existsSync(snapshotPath + ".sha256")
   const hash = tracked ? digest(readFileSync(snapshotPath, "utf8")) : null
-  const { generate } = await import("../dist/compiler/index.js")
+  const { generateArtifacts } = await import("../dist/compiler/index.js")
   let generated
+  let manifest
   try {
-    generated = generate(schema, sources, config)
+    const result = generateArtifacts(schema, sources, { ...config, persistedManifest: undefined })
+    generated = result.code
+    manifest = result.manifest
   } catch (error) {
     fail(error.message)
   }
   if (tracked) generated = "// Schema snapshot sha256: " + hash + "\n" + generated
   const current = existsSync(out) ? readFileSync(out, "utf8") : ""
+  const currentManifest = manifestPath && existsSync(manifestPath) ? readFileSync(manifestPath, "utf8") : null
+  const outStale = current !== generated
+  const manifestStale = manifestPath !== null && currentManifest !== manifest
   if (args.includes("--check")) {
-    if (current !== generated) fail(`${relative(base, out)} is out of date; run graphql-orm-client generate`)
+    const stale = []
+    if (outStale) stale.push(relative(base, out))
+    if (manifestStale) stale.push(relative(base, manifestPath))
+    if (stale.length) fail(`${stale.join(", ")} is out of date; run graphql-orm-client generate`)
     return `${relative(base, out)} is current (${sources.length} documents)`
   }
   // A watch leaves an unchanged module alone, so a dev server doesn't reload for nothing.
-  if (unchangedIsCurrent && current === generated) return `${relative(base, out)} is current (${sources.length} documents)`
-  mkdirSync(dirname(out), { recursive: true })
-  writeFileSync(out, generated)
-  return `Wrote ${relative(base, out)} (${sources.length} documents from ${files.length} files)`
+  if (unchangedIsCurrent && !outStale && !manifestStale) return `${relative(base, out)} is current (${sources.length} documents)`
+  if (!unchangedIsCurrent || outStale) {
+    mkdirSync(dirname(out), { recursive: true })
+    writeFileSync(out, generated)
+  }
+  if (manifestPath && (!unchangedIsCurrent || manifestStale)) {
+    mkdirSync(dirname(manifestPath), { recursive: true })
+    writeFileSync(manifestPath, manifest)
+  }
+  const written = [relative(base, out), ...(manifestPath ? [relative(base, manifestPath)] : [])].join(" and ")
+  return `Wrote ${written} (${sources.length} documents from ${files.length} files)`
 }
 
 /**
@@ -97,6 +113,12 @@ async function watchCommand(args) {
   const extensions = config.extensions ?? [".ts", ".tsx"]
   const one = (path) => ({ directory: dirname(path), recursive: false, accept: (file) => file === basename(path) })
   const targets = [one(configPath), one(resolve(base, config.schema))]
+  if (config.clientMetadata !== undefined) {
+    const metaEntries = Array.isArray(config.clientMetadata) ? config.clientMetadata : [config.clientMetadata]
+    for (const entry of metaEntries) {
+      if (typeof entry === "string" && entry.trim()) targets.push(one(resolve(base, entry)))
+    }
+  }
   for (const entry of config.documents ?? ["src"]) {
     const path = resolve(base, entry)
     if (!existsSync(path)) console.error(`Not watching ${entry}: it doesn't exist`)
@@ -151,6 +173,28 @@ async function loadProject(args) {
     }
   })
   config.documentPaths = documentPaths
+  if (config.clientMetadata !== undefined) {
+    const metaEntries = Array.isArray(config.clientMetadata) ? config.clientMetadata : [config.clientMetadata]
+    if (!metaEntries.length || !metaEntries.every((entry) => typeof entry === "string" && entry.trim())) {
+      fail("clientMetadata must be a file path or an array of file paths")
+    }
+    config.clientMetadata = metaEntries.map((entry) => {
+      const fullPath = resolve(base, entry)
+      if (!existsSync(fullPath)) fail(`clientMetadata: file not found at ${entry}`)
+      try {
+        return JSON.parse(readFileSync(fullPath, "utf8"))
+      } catch (error) {
+        fail(`clientMetadata (${entry}): ${error.message}`)
+      }
+    })
+  }
+  let manifestPath = null
+  if (config.persistedManifest !== undefined) {
+    if (typeof config.persistedManifest !== "string" || !config.persistedManifest.trim()) {
+      fail("persistedManifest must be a non-empty file path")
+    }
+    manifestPath = resolve(base, config.persistedManifest)
+  }
   const snapshotPath = resolve(base, config.schema)
   if (command === "generate" && args.includes("--check") && existsSync(snapshotPath + ".sha256") &&
       readFileSync(snapshotPath + ".sha256", "utf8") !== digest(readFileSync(snapshotPath, "utf8")) + "\n")
@@ -162,7 +206,7 @@ async function loadProject(args) {
   } catch (error) {
     fail(`${config.schema}: ${error.message}`)
   }
-  return { config, base, schema, sources, files, out }
+  return { config, base, schema, sources, files, out, manifestPath }
 }
 
 /**

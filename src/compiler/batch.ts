@@ -14,8 +14,27 @@ import {
   type GraphQLSchema,
 } from "graphql"
 import type { BatchSpec, FragmentArtifact, LinkSelection, OperationArtifact, Selection } from "../artifact.js"
-import { hasDirective, isPlural, keyFieldsOf, usedFragments } from "./schema-info.js"
-import { CompileError, type CompileOptions, type NestedCompiler } from "./types.js"
+import { clientMetadataIndex, hasDirective, isPlural, keyFieldsOf, usedFragments } from "./schema-info.js"
+import { CompileError, type ClientMetadataRelationship, type CompileOptions, type NestedCompiler } from "./types.js"
+
+function relationshipMeta(parentName: string, fieldName: string, options: CompileOptions): ClientMetadataRelationship | undefined {
+  return options.clientMetadata
+    ? clientMetadataIndex(options.clientMetadata).get(parentName)?.relationships?.find((rel) => rel.field_name === fieldName)
+    : undefined
+}
+
+/** Resolve the foreign key of a `@batch` field, from its literal argument or `clientMetadata`. */
+export function batchForeignKey(parentName: string, node: FieldNode, options: CompileOptions): string | undefined {
+  const directive = node.directives?.find((d) => d.name.value === "batch")
+  if (!directive) return undefined
+  const explicit = directive.arguments?.find((a) => a.name.value === "foreignKey")?.value
+  if (explicit?.kind === Kind.STRING) return explicit.value
+  const mapping = relationshipMeta(parentName, node.name.value, options)?.key_mapping
+  if (mapping?.mode === "batchable" && mapping.target_filterable && mapping.source_fields.length === 1 && mapping.target_fields.length === 1) {
+    return mapping.source_fields[0]
+  }
+  return undefined
+}
 
 export function batchSpec(
   schema: GraphQLSchema,
@@ -29,11 +48,25 @@ export function batchSpec(
   const directive = node.directives?.find(d => d.name.value === "batch")
   if (!directive) return
   const fail = (why: string): never => { throw new CompileError([`${parent.name}.${node.name.value}: @batch ${why}`]) }
-  const arg = (name: string): string => {
-    const value = directive.arguments?.find(a => a.name.value === name)?.value
-    return value?.kind === Kind.STRING ? value.value : fail(`requires literal ${name}`)
+  const rel = relationshipMeta(parent.name, node.name.value, options)
+  let derivedForeignKey: string | undefined
+  let derivedKey: string | undefined
+  if (rel) {
+    const mapping = rel.key_mapping
+    if (mapping.mode === "not_batchable") return fail(`is not batchable according to clientMetadata${mapping.reason ? `: ${mapping.reason}` : ""}`)
+    if (mapping.mode === "no_exposed_key") return fail("has no exposed key according to clientMetadata (no_exposed_key)")
+    if (!mapping.target_filterable) return fail("target key is not filterable according to clientMetadata (target_filterable: false)")
+    if (mapping.source_fields.length === 1 && mapping.target_fields.length === 1) {
+      derivedForeignKey = mapping.source_fields[0]
+      derivedKey = mapping.target_fields[0]
+    }
   }
-  const foreignKey = arg("foreignKey"), root = arg("root"), key = arg("key")
+  const arg = (name: string, fallback?: string): string => {
+    const found = directive.arguments?.find(a => a.name.value === name)
+    if (!found) return fallback ?? fail(`requires literal ${name}`)
+    return found.value.kind === Kind.STRING ? found.value.value : fail(`requires literal ${name}`)
+  }
+  const foreignKey = arg("foreignKey", derivedForeignKey), root = arg("root"), key = arg("key", derivedKey)
   const limitNode = directive.arguments?.find(a => a.name.value === "limit")?.value
   const limit = limitNode?.kind === Kind.INT ? Number(limitNode.value) : 100
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) fail("limit must be 1–100")

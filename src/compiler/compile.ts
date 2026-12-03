@@ -15,6 +15,7 @@ import {
   type SelectionSetNode,
 } from "graphql"
 import type { FragmentArtifact, OperationArtifact } from "../artifact.js"
+import type { LifetimePolicy } from "../store/lifetime.js"
 import { shareBatches } from "./batch.js"
 import { applyFragmentArguments, usesFragmentArguments } from "./fragment-arguments.js"
 import {
@@ -29,6 +30,8 @@ import {
 import { printStable } from "./print.js"
 import { compileRefetch } from "./refetch.js"
 import {
+  LIFETIME_ENCODINGS,
+  clientMetadataIndex,
   clientSchemaOf,
   hasDirective,
   listTypes,
@@ -53,7 +56,20 @@ import {
 } from "./types.js"
 
 export { CompileError, matchesPath } from "./types.js"
-export type { CompileOptions, CompileResult, LiveAreaReport, StrictLevel, VersionPolicy } from "./types.js"
+export type {
+  ClientMetadataChangedStream,
+  ClientMetadataEntity,
+  ClientMetadataKeyMapping,
+  ClientMetadataLifetime,
+  ClientMetadataLifetimeEncoding,
+  ClientMetadataRelationship,
+  CompileOptions,
+  CompileResult,
+  GraphqlClientMetadata,
+  LiveAreaReport,
+  StrictLevel,
+  VersionPolicy,
+} from "./types.js"
 export { keyFieldsOf } from "./schema-info.js"
 export { mayLeaveOut } from "./selections.js"
 
@@ -76,9 +92,24 @@ export function compile(
 function compileDocuments(
   schema: GraphQLSchema,
   sources: readonly (string | DocumentNode)[],
-  options: CompileOptions,
+  rawOptions: CompileOptions,
   nested: boolean
 ): CompileResult {
+  const metaIndex = !nested && rawOptions.clientMetadata !== undefined ? clientMetadataIndex(rawOptions.clientMetadata) : null
+  const options: CompileOptions = (() => {
+    if (!metaIndex) return rawOptions
+    const mergedLifetimes: Record<string, LifetimePolicy> = {}
+    for (const entity of metaIndex.values()) {
+      if (entity.lifetime) {
+        mergedLifetimes[entity.entity_name] = {
+          field: entity.lifetime.field,
+          format: LIFETIME_ENCODINGS[entity.lifetime.encoding],
+        }
+      }
+    }
+    if (rawOptions.lifetimes) Object.assign(mergedLifetimes, rawOptions.lifetimes)
+    return Object.keys(mergedLifetimes).length ? { ...rawOptions, lifetimes: mergedLifetimes } : rawOptions
+  })()
   const clientSchema = clientSchemaOf(schema)
   const documents = sources.map((source) => (typeof source === "string" ? parse(source) : source))
   const paths = new Map<FragmentDefinitionNode | OperationDefinitionNode, readonly string[]>()
@@ -270,7 +301,7 @@ function compileDocuments(
       keys: pick(metadata.keys, reachable),
       versions: pick(metadata.versions, reachable),
       ...(Object.keys(pick(metadata.versionCompare, reachable)).length ? { versionCompare: pick(metadata.versionCompare, reachable) } : {}),
-      ...(options.lifetimes ? { lifetimes: pick(options.lifetimes, reachable) } : {}),
+      ...(options.lifetimes && (rawOptions.lifetimes || Object.keys(pick(options.lifetimes, reachable)).length) ? { lifetimes: pick(options.lifetimes, reachable) } : {}),
       name,
       text,
       hash: createHash("sha256").update(text).digest("hex"),

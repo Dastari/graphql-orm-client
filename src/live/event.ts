@@ -20,27 +20,41 @@ export function processLiveEvent(
   thin: boolean,
   holders: ReadonlyMap<string, Targets>,
   lists: ReadonlyMap<string, readonly string[]>,
-  onReceived: (typename: string) => void,
-  onEvent: (holders: ReadonlySet<string>, typename: string, stale: boolean, fragments: readonly string[]) => void
+  onReceived: (typename: string, started?: boolean) => void,
+  onEvent: (holders: ReadonlySet<string>, typename: string, stale: boolean, fragments: readonly string[]) => void,
+  onCursor?: (cursor: string) => void
 ): void {
-  const payload = response.data?.[artifact.field] as Record<string, unknown> | null | undefined
-  const entity = payload?.[artifact.entityField] as Record<string, unknown> | null | undefined
-  if (!payload || !entity) return
-  const id = identify(entity, keys)
+  const { typename, field, entityField, actionField, changeKindField, idField, keyField, startedField, cursorField, rereadFragments = [] } = artifact
+  const operation = thin ? artifact.thinOperation! : artifact.operation
+  const payload = response.data?.[field] as Record<string, unknown> | null | undefined
+  if (!payload) return
+  if (cursorField && typeof payload[cursorField] === "string") onCursor?.(payload[cursorField] as string)
+  if (startedField && payload[startedField] === true) return onReceived(typename, true)
+  const entity = payload[entityField] as Record<string, unknown> | null | undefined
+  const deleted = payload[actionField] === "DELETED"
+  const kf = keys[typename]
+  const rawKey = keyField ? payload[keyField] : null
+  const target = entity ?? (deleted
+    ? rawKey && typeof rawKey === "object"
+      ? { ...(rawKey as Record<string, unknown>), __typename: typename }
+      : idField && kf?.length === 1
+        ? { __typename: typename, [kf[0]!]: payload[idField] }
+        : null
+    : null)
+  const id = target ? identify(target, keys) : null
   if (id === null) return
   // A stream without keys carries every record of the type; only held records are written.
-  onReceived(artifact.typename)
-  const listHolders = new Set(listHoldersOf(lists, artifact.typename))
-  if (!hasHeldRecord(holders, artifact.typename, id)) {
+  onReceived(typename)
+  const listHolders = new Set(listHoldersOf(lists, typename))
+  if (!hasHeldRecord(holders, typename, id)) {
     // Not written, so a stored copy is behind the server (`installFreshness`).
     store.freshness?.outdate(id)
-    onEvent(listHolders, artifact.typename, thin, artifact.rereadFragments ?? [])
+    onEvent(listHolders, typename, thin, rereadFragments)
     return
   }
-  const deleted = payload[artifact.actionField] === "DELETED"
   // A child was deleted under this record, which still exists (graphql-orm 0.93.0, #290). The event says only that
   // something below it changed, so the queries holding it read again.
-  const childDeleted = deleted && artifact.changeKindField !== undefined && payload[artifact.changeKindField] === "PROPAGATED"
+  const childDeleted = deleted && changeKindField !== undefined && payload[changeKindField] === "PROPAGATED"
   if (childDeleted) {
     // Nothing to write.
   } else if (deleted) {
@@ -50,15 +64,15 @@ export function processLiveEvent(
     // The event payload has no key and nothing reads it afterwards, so it isn't kept. Objects
     // embedded in the changed entity stay with it.
     const embedded = new Set<string>()
-    normalize(store, artifact.operation.normalization, response.data!, { ...contextOf(artifact.operation, variables), keys, embedded }, root, "Subscription")
+    normalize(store, operation.normalization, response.data!, { ...contextOf(operation, variables), keys, embedded }, root, "Subscription")
     store.delete(root)
     for (const embeddedId of embedded) if (embeddedId.startsWith(`${root}.`)) store.delete(embeddedId)
   }
   // The event said the record changed without carrying everything its holders read, so it isn't fresh (`installFreshness`).
-  if (thin || childDeleted || artifact.rereadFragments?.length) store.freshness?.outdate(id)
+  if (thin || childDeleted || rereadFragments.length) store.freshness?.outdate(id)
   store.publish()
   for (const [holder, targets] of holders) {
-    if (targets.get(artifact.typename)?.has(id)) listHolders.add(holder)
+    if (targets.get(typename)?.has(id)) listHolders.add(holder)
   }
-  onEvent(listHolders, artifact.typename, thin || childDeleted, artifact.rereadFragments ?? [])
+  onEvent(listHolders, typename, thin || childDeleted, rereadFragments)
 }

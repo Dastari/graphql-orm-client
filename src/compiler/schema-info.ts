@@ -25,6 +25,7 @@ import {
   type SelectionSetNode,
 } from "graphql"
 import type { LiveMode, Selection } from "../artifact.js"
+import type { LifetimePolicy } from "../store/lifetime.js"
 import { hasDefault } from "./print.js"
 import {
   CLIENT_DIRECTIVE_NAMES,
@@ -33,13 +34,16 @@ import {
   DEFAULT_PAGED,
   NODE_ID,
   RECORD_VERSION,
+  type ClientMetadataEntity,
+  type ClientMetadataLifetimeEncoding,
   type CompileOptions,
+  type GraphqlClientMetadata,
   type PagedNames,
   type VersionPolicy,
 } from "./types.js"
 
 const CLIENT_DIRECTIVES = parse(`
-  directive @batch(foreignKey: String!, root: String!, key: String!, limit: Int = 100) on FIELD
+  directive @batch(foreignKey: String, root: String!, key: String, limit: Int = 100) on FIELD
   directive @live(enabled: Boolean = true) on FRAGMENT_DEFINITION
   directive @poll(reason: String!) on QUERY | FRAGMENT_DEFINITION
   directive @sensitive on QUERY | MUTATION
@@ -47,6 +51,89 @@ const CLIENT_DIRECTIVES = parse(`
   directive @refetchable(queryName: String) on FRAGMENT_DEFINITION
   directive @paged(paging: String) on FIELD
 `)
+
+export const LIFETIME_ENCODINGS: Readonly<Record<ClientMetadataLifetimeEncoding, LifetimePolicy["format"]>> = {
+  rfc3339_utc: "rfc3339",
+  unix_seconds: "unix-seconds",
+  unix_milliseconds: "unix-milliseconds",
+  sqlite_utc_text: "sqlite-utc",
+}
+
+/** Validate and index one or more `GraphqlClientMetadata` v1 documents by `entity_name`. */
+export function clientMetadataIndex(
+  input: GraphqlClientMetadata | readonly GraphqlClientMetadata[] | undefined
+): ReadonlyMap<string, ClientMetadataEntity> {
+  const index = new Map<string, ClientMetadataEntity>()
+  if (input === undefined) return index
+  const list = Array.isArray(input) ? input : [input]
+  const problems: string[] = []
+  list.forEach((doc, docIndex) => {
+    const label = list.length === 1 ? "clientMetadata" : `clientMetadata[${docIndex}]`
+    if (!doc || typeof doc !== "object") {
+      problems.push(`${label}: expected a GraphqlClientMetadata object`)
+      return
+    }
+    const raw = doc as Record<string, unknown>
+    if (raw.version !== 1) {
+      problems.push(`${label}: unsupported version ${JSON.stringify(raw.version)}; expected 1`)
+      return
+    }
+    if (!Array.isArray(raw.entities)) {
+      problems.push(`${label}: entities must be an array`)
+      return
+    }
+    for (const entry of raw.entities) {
+      if (!entry || typeof entry !== "object" || typeof (entry as { entity_name?: unknown }).entity_name !== "string" || !(entry as { entity_name: string }).entity_name) {
+        problems.push(`${label}: each entity requires a non-empty string entity_name`)
+        continue
+      }
+      const entity = entry as ClientMetadataEntity
+      if (entity.changed_stream !== undefined && entity.changed_stream !== null) {
+        if (typeof entity.changed_stream !== "object" || !Array.isArray(entity.changed_stream.carried_fields) || !entity.changed_stream.carried_fields.every((f) => typeof f === "string")) {
+          problems.push(`${label}.${entity.entity_name}.changed_stream: carried_fields must be an array of strings`)
+          continue
+        }
+      }
+      if (entity.lifetime !== undefined && entity.lifetime !== null) {
+        if (typeof entity.lifetime !== "object" || typeof entity.lifetime.field !== "string" || !entity.lifetime.field || !(entity.lifetime.encoding in LIFETIME_ENCODINGS)) {
+          problems.push(`${label}.${entity.entity_name}.lifetime: requires field and valid encoding (${Object.keys(LIFETIME_ENCODINGS).join(", ")})`)
+          continue
+        }
+      }
+      if (entity.relationships !== undefined) {
+        if (!Array.isArray(entity.relationships)) {
+          problems.push(`${label}.${entity.entity_name}.relationships: must be an array`)
+          continue
+        }
+        for (const rel of entity.relationships) {
+          const mapping = rel?.key_mapping as Record<string, unknown> | undefined
+          const mode = mapping?.mode
+          const validBatchable = mode === "batchable" &&
+            Array.isArray(mapping?.source_fields) && mapping.source_fields.every((f) => typeof f === "string") &&
+            Array.isArray(mapping?.target_fields) && mapping.target_fields.every((f) => typeof f === "string") &&
+            typeof mapping?.target_filterable === "boolean"
+          if (!rel || typeof rel.field_name !== "string" || !rel.field_name || typeof rel.target !== "string" || !rel.target ||
+            !(validBatchable || mode === "not_batchable" || mode === "no_exposed_key")) {
+            problems.push(`${label}.${entity.entity_name}.relationships: invalid relationship metadata entry`)
+          }
+        }
+      }
+      const existing = index.get(entity.entity_name)
+      if (!existing) index.set(entity.entity_name, entity)
+      else {
+        const relationships = [...(existing.relationships ?? []), ...(entity.relationships ?? [])]
+        index.set(entity.entity_name, {
+          entity_name: entity.entity_name,
+          changed_stream: entity.changed_stream ?? existing.changed_stream,
+          lifetime: entity.lifetime ?? existing.lifetime,
+          ...(relationships.length ? { relationships } : {}),
+        })
+      }
+    }
+  })
+  if (problems.length) throw new CompileError(problems)
+  return index
+}
 
 // Each live type compiles nested documents, so without this a large schema is extended hundreds of times.
 const clientSchemas = new WeakMap<GraphQLSchema, GraphQLSchema>()
@@ -246,7 +333,8 @@ export function reachableTypes(selections: readonly Selection[], found = new Set
  * required argument besides the key. It says nothing about whether the type has a key.
  */
 export function changedStreamOf(schema: GraphQLSchema, typename: string, options: CompileOptions) {
-  const fieldName = options.liveField?.(typename) ?? `${typename}Changed`
+  const entityMeta = options.clientMetadata ? clientMetadataIndex(options.clientMetadata).get(typename) : undefined
+  const fieldName = options.liveField?.(typename) ?? entityMeta?.changed_stream?.root_field ?? `${typename}Changed`
   const subField = schema.getSubscriptionType()?.getFields()[fieldName]
   const payload = subField ? getNamedType(subField.type) : undefined
   if (!subField || !payload || !isObjectType(payload)) return undefined
@@ -254,6 +342,20 @@ export function changedStreamOf(schema: GraphQLSchema, typename: string, options
   const entity = payloadFields.find((candidate) => getNamedType(candidate.type).name === typename)
   const action = payloadFields.find((candidate) => candidate.name.toLowerCase() === "action")
   const changeKind = payloadFields.find((candidate) => candidate.name.toLowerCase() === "changekind")
+  const idField = payloadFields.find((candidate) =>
+    candidate.name.toLowerCase() === "id" &&
+    candidate !== entity &&
+    candidate.args.length === 0 &&
+    !isPlural(candidate.type) &&
+    isScalarType(getNamedType(candidate.type))
+  )
+  const keyField = payloadFields.find((candidate) =>
+    candidate.name.toLowerCase() === "key" &&
+    candidate !== entity &&
+    candidate.args.length === 0 &&
+    !isPlural(candidate.type) &&
+    isObjectType(getNamedType(candidate.type))
+  )
   if (!entity || !action) return undefined
   const keysArg = subField.args.find((arg) => arg.name.toLowerCase() === "keys")
   const keyArg = subField.args.find((arg) => arg.name.toLowerCase() === "key")
@@ -261,7 +363,33 @@ export function changedStreamOf(schema: GraphQLSchema, typename: string, options
   const arg = keysArg ?? keyArg
   // A stream needing another required argument cannot be generated from the ORM key contract.
   if (subField.args.some((candidate) => candidate !== arg && isNonNullType(candidate.type) && !hasDefault(candidate))) return undefined
-  return { fieldName, entity, action, changeKind, arg, mode }
+  const startedArg = subField.args.find((candidate) =>
+    candidate.name.toLowerCase() === "started" &&
+    (!isNonNullType(candidate.type) || hasDefault(candidate)) &&
+    !isListType(isNonNullType(candidate.type) ? candidate.type.ofType : candidate.type) &&
+    getNamedType(candidate.type).name === "Boolean"
+  )
+  const startedField = payloadFields.find((candidate) =>
+    candidate.name.toLowerCase() === "started" &&
+    candidate.args.length === 0 &&
+    !isPlural(candidate.type) &&
+    getNamedType(candidate.type).name === "Boolean"
+  )
+  const started = startedArg && startedField ? { arg: startedArg, field: startedField } : undefined
+  const afterArg = subField.args.find((candidate) =>
+    candidate.name.toLowerCase() === "after" &&
+    !isNonNullType(candidate.type) &&
+    !isListType(candidate.type) &&
+    getNamedType(candidate.type).name === "String"
+  )
+  const cursorField = payloadFields.find((candidate) =>
+    candidate.name.toLowerCase() === "cursor" &&
+    candidate.args.length === 0 &&
+    !isPlural(candidate.type) &&
+    getNamedType(candidate.type).name === "String"
+  )
+  const replay = afterArg && cursorField ? { arg: afterArg, field: cursorField } : undefined
+  return { fieldName, entity, action, changeKind, idField, keyField, started, replay, arg, mode }
 }
 
 /** Why a type with a usable `Changed` stream still can't be live (it has no key), and how to give it one. */
@@ -286,21 +414,30 @@ export function listTypes(schema: GraphQLSchema, selections: readonly Selection[
     if (!fieldDef) continue
     const type = getNamedType(fieldDef.type)
     const unwrapped = isNonNullType(fieldDef.type) ? fieldDef.type.ofType : fieldDef.type
-    // Generated aggregates share their result objects across entities. The root name cannot
-    // identify their source; a unique shared filter input with a connection root can.
-    if (isListType(unwrapped) && isObjectType(type) && type.name === "GraphqlAggregateResultRow") {
-      const candidates = new Set<string>()
-      const inputs = new Set(fieldDef.args.map(arg => getNamedType(arg.type)).filter(isInputObjectType))
-      for (const candidate of Object.values(parent.getFields())) {
-        if (!candidate.args.some(arg => inputs.has(getNamedType(arg.type) as GraphQLInputObjectType))) continue
-        const connection = getNamedType(candidate.type)
-        if (!isObjectType(connection)) continue
-        const edgeField = connection.getFields()[names.edges]
-        const edgeType = edgeField && getNamedType(edgeField.type)
-        const nodeField = edgeType && isObjectType(edgeType) ? edgeType.getFields()[names.node] : undefined
-        if (nodeField) candidates.add(getNamedType(nodeField.type).name)
-      }
-      if (candidates.size === 1) add(schema.getType([...candidates][0]!)!)
+    // Generated aggregates with `aggregate_source = true` (#372) expose their source entity on
+    // the row type (`SourceEntity`/`sourceEntity`); older shared `GraphqlAggregateResultRow` roots
+    // fall back to a unique shared filter input with a connection root.
+    if (isListType(unwrapped) && isObjectType(type)) {
+      const fields = type.getFields()
+      const hasBuckets = "Groups" in fields || "groups" in fields || "Metrics" in fields || "metrics" in fields
+      const sourceField = hasBuckets ? (fields.SourceEntity ?? fields.sourceEntity) : undefined
+      const sourceType = sourceField ? getNamedType(sourceField.type) : undefined
+      if (sourceType && isObjectType(sourceType)) {
+        add(sourceType)
+      } else if (type.name === "GraphqlAggregateResultRow") {
+        const candidates = new Set<string>()
+        const inputs = new Set(fieldDef.args.map(arg => getNamedType(arg.type)).filter(isInputObjectType))
+        for (const candidate of Object.values(parent.getFields())) {
+          if (!candidate.args.some(arg => inputs.has(getNamedType(arg.type) as GraphQLInputObjectType))) continue
+          const connection = getNamedType(candidate.type)
+          if (!isObjectType(connection)) continue
+          const edgeField = connection.getFields()[names.edges]
+          const edgeType = edgeField && getNamedType(edgeField.type)
+          const nodeField = edgeType && isObjectType(edgeType) ? edgeType.getFields()[names.node] : undefined
+          if (nodeField) candidates.add(getNamedType(nodeField.type).name)
+        }
+        if (candidates.size === 1) add(schema.getType([...candidates][0]!)!)
+      } else add(type)
     } else if (isListType(unwrapped)) add(type)
     if (isObjectType(type)) {
       const edges = type.getFields()[names.edges]
