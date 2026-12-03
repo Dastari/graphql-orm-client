@@ -1,8 +1,11 @@
-import { expect, it } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createClient, OperationError } from "../src/client.js"
 import { markNotSent } from "../src/outcome.js"
 import { createHttpNetwork } from "../src/transport.js"
 import { ops, mockNetwork } from "./fixtures.js"
+
+beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}) })
+afterEach(() => { vi.restoreAllMocks() })
 
 it.each([
   [{ data: { UpdateWidget: { Success: true } } }, "confirmed"],

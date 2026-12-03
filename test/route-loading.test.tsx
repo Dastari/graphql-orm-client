@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { StrictMode } from "react"
 import { act, cleanup, render, screen } from "@testing-library/react"
-import { afterEach, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { buildSchema } from "graphql"
 import { createClient } from "../src/client.js"
 import { ClientProvider, useLoadedQuery } from "../src/react/index.js"
@@ -9,7 +9,8 @@ import { compile, generate } from "../src/compiler/index.js"
 import { schema, ops, widget, catalog, mockNetwork } from "./fixtures.js"
 import { createMockNetwork, createMockStreams } from "../src/test/index.js"
 
-afterEach(() => { cleanup(); vi.useRealTimers() })
+beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}) })
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks() })
 const deferred = () => { let resolve!: (value: any) => void; const promise = new Promise<any>(r => resolve = r); return { promise, resolve } }
 function View({ loaded }: { loaded: ReturnType<ReturnType<typeof createClient>["loadQuery"]> }) {
   const state = useLoadedQuery(loaded)
@@ -18,7 +19,7 @@ function View({ loaded }: { loaded: ReturnType<ReturnType<typeof createClient>["
 it("starts before mount, shares one in-flight read across two StrictMode views, and closes", async () => {
   const pending = deferred(), streams = createMockStreams()
   const { network, requests } = mockNetwork(() => pending.promise)
-  const client = createClient({ network, live: { artifacts: {}, subscribe: streams.subscribe } })
+  const client = createClient({ network, live: { artifacts: {}, subscribe: streams.subscribe, onDiagnostic: null } })
   const loaded = client.loadQuery(ops.CatalogPage, {})
   expect(requests).toHaveLength(1)
   const view = render(<StrictMode><ClientProvider client={client}><View loaded={loaded}/><View loaded={loaded}/></ClientProvider></StrictMode>)

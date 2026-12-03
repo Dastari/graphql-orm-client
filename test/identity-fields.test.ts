@@ -240,6 +240,7 @@ describe("compiler-added identity and version fields", () => {
     const { operations } = compile(schema, documents)
     const all = Array.from({ length: 5 }, (_, i) => ticket(`t${i}`, 1))
     const client = createClient({
+      missingFields: "off",
       network: {
         execute: async ({ variables }) => {
           const { Limit, Offset } = (variables as { Page: { Limit: number; Offset: number } }).Page
@@ -260,6 +261,7 @@ describe("compiler-added identity and version fields", () => {
     for (const identityFields of ["selected", "always"] as const) {
       const artifact = compile(schema, [sensitive], { identityFields }).operations.SecretTitles!
       const client = createClient({
+        missingFields: "off",
         network: {
           execute: async ({ variables }) => {
             const { Limit, Offset } = (variables as { Page: { Limit: number; Offset: number } }).Page
@@ -279,6 +281,7 @@ describe("compiler-added identity and version fields", () => {
     const rows = [ticket("t0", 1, "zero"), ticket("t1", 1, "one")]
     const pending: ((rows: Row[]) => void)[] = []
     const client = createClient({
+      missingFields: "off",
       network: {
         execute: () => new Promise((resolve) => pending.push((answer) => resolve({ data: page(answer, false, answer.length) }))),
       },

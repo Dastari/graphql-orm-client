@@ -96,6 +96,7 @@ describe("generate", () => {
     keys: { Slot: ["Site", "Name"], PageInfo: null },
     versions: { Widget: "RowVersion" },
     importFrom: "../../src/index.js",
+    onWarning: () => {},
   }
   const source = generate(schema, documents, options)
 

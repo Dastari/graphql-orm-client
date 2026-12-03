@@ -1,8 +1,11 @@
 import { setFlagsFromString } from "node:v8"
 import { runInNewContext } from "node:vm"
-import { describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createClient } from "../src/client.js"
 import { catalog, mockNetwork, ops, widget } from "./fixtures.js"
+
+beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}) })
+afterEach(() => { vi.restoreAllMocks() })
 
 setFlagsFromString("--expose-gc")
 const gc = runInNewContext("gc") as () => void

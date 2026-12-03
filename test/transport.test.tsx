@@ -90,7 +90,7 @@ describe("useMutation", () => {
       if (fail) throw new Error("offline")
       return { data: { UpdateWidget: { __typename: "WidgetResult", Success: true, Entity: widget("d1", { Name: variables.Name }) } } }
     })
-    const client = createClient({ network })
+    const client = createClient({ network, missingFields: "off" })
     const { snapshot } = await client.execute<{ Widget: object }>(ops.WidgetPage, { Id: "d1" })
     const ref = snapshot.data.Widget
     function Rename() {

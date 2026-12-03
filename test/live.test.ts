@@ -20,6 +20,7 @@ function setup(
       settleMs: false,
       subscribe: subscriptions.subscribe,
       debounceMs: 0,
+      onDiagnostic: null,
       setTimeout: () => 0,
       clearTimeout: () => {},
       ...live,

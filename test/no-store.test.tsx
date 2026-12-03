@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
 import { inspect } from "node:util"
 import { act, render, screen } from "@testing-library/react"
-import { describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createClient, readFragment, type Client } from "../src/client.js"
 import { encodeNodeId } from "../src/node-id.js"
 import { ClientProvider, useMutation } from "../src/react/index.js"
 import { frags, mockNetwork, ops, ticket, ticketPage } from "./fixtures.js"
+
+beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}) })
+afterEach(() => { vi.restoreAllMocks() })
 
 const SECRET = "SECRET-SENTINEL-7f3a91"
 const AUDIT_SECRET = "AUDIT-SENTINEL-c20b44"

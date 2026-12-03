@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 import { act, render, screen } from "@testing-library/react"
-import { describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { OperationError, createClient, readFragment } from "../src/client.js"
 import { ClientProvider, useMutation, useQuery, useSubscription } from "../src/react/index.js"
 import { widget, catalog, frags, mockNetwork, mockSubscriptions, ops, ticket, ticketPage, ticketServer } from "./fixtures.js"
+
+beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}) })
+afterEach(() => { vi.restoreAllMocks() })
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 type TicketsData = { Tickets: { Edges: { Node: object }[] } }

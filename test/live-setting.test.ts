@@ -9,11 +9,11 @@ const row = 'fragment Row on Widget { Name RecordVersion }'
 const page = 'query Page { Widgets { ...Row } }'
 describe('live generation settings', () => {
   it('keeps explicit default and supports default, area paths and opt-out', () => {
-    expect(compile(schema, [row, page]).live).toEqual({})
-    expect(compile(schema, [row, page], { live: 'explicit' }).operations.Page?.lists).toEqual([])
+    expect(compile(schema, [row, page], { onWarning: () => {} }).live).toEqual({})
+    expect(compile(schema, [row, page], { live: 'explicit', onWarning: () => {} }).operations.Page?.lists).toEqual([])
     expect(compile(schema, [row, page], { live: 'default' }).operations.Page?.lists).toEqual(['Widget'])
     for (const [file, enabled] of [['src/area/row.ts', true], ['src/other/row.ts', false]] as const) {
-      const result = compile(schema, [row, page], { live: { default: ['src/area/**'] }, documentPaths: { [row]: [file], [page]: ['src/area/page.ts'] } })
+      const result = compile(schema, [row, page], { live: { default: ['src/area/**'] }, documentPaths: { [row]: [file], [page]: ['src/area/page.ts'] }, onWarning: () => {} })
       expect(result.fragments.Row?.live).toBe(enabled)
       expect(result.operations.Page?.lists).toEqual(enabled ? ['Widget'] : [])
     }
@@ -27,7 +27,7 @@ describe('live generation settings', () => {
     expect(warnings.filter((w) => w.startsWith('live.default'))).toEqual(['live.default pattern "src/area/**" matches no file that defines a fragment, so it makes nothing live. A pattern matches the file a fragment is written in, not the files that spread it.'])
     for (const live of ['explicit', 'default', { default: ['src/**'] }] as const) {
       const disabled = row.replace('Widget {', 'Widget @live(enabled: false) {')
-      const result = compile(schema, [disabled, page], { live })
+      const result = compile(schema, [disabled, page], { live, onWarning: () => {} })
       expect(result.live).toEqual({})
       expect(result.operations.Page?.lists).toEqual([])
       expect(result.operations.Page?.text).not.toContain('@live')

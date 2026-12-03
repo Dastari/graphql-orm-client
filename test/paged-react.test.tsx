@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { act, render, screen } from "@testing-library/react"
 import { StrictMode } from "react"
-import { describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createClient, type OperationRequest } from "../src/client.js"
 import { ClientProvider, useFragmentList, usePagedQuery } from "../src/react/index.js"
 import { frags, mockNetwork, ops, ticketServer } from "./fixtures.js"
+
+beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}) })
+afterEach(() => { vi.restoreAllMocks() })
 
 type TicketsData = { Tickets: { Edges: { Node: object }[] } }
 

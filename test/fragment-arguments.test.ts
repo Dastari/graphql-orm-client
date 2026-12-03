@@ -184,7 +184,7 @@ describe("fragment arguments", () => {
       "operation Q: fragment Avatar is spread twice on one object with different arguments (size: 1) and (size: 2); spread each under its own alias",
     ])
     // The same values twice are one copy.
-    const same = compile(schema, [avatar, `query Q { Widget(Id: "w1") { ...Avatar @arguments(size: 1) ...Avatar } }`]).operations.Q!
+    const same = compile(schema, [avatar, `query Q { Widget(Id: "w1") { ...Avatar @arguments(size: 1) ...Avatar } }`], { onWarning: () => {} }).operations.Q!
     expect([...same.text.matchAll(/^fragment /gm)]).toHaveLength(1)
   })
 
@@ -350,7 +350,7 @@ describe("fragment arguments", () => {
 
   it("fails when a copy's name is taken by a fragment of the application", () => {
     const documents = [thumb, `query One { Widget(Id: "w1") { ...Thumb @arguments(size: 10) } }`]
-    const copy = /fragment (Thumb_[0-9a-f]{8})/.exec(compile(schema, documents).operations.One!.text)![1]!
+    const copy = /fragment (Thumb_[0-9a-f]{8})/.exec(compile(schema, documents, { onWarning: () => {} }).operations.One!.text)![1]!
     expect(problemsOf(() => compile(schema, [...documents, `fragment ${copy} on Widget { Id }`]))).toEqual([
       `Fragment ${copy} has the name the compiler gives the copy of fragment Thumb for {size: 10}; rename it`,
     ])
@@ -407,14 +407,14 @@ describe("fragment arguments", () => {
   })
 
   it("compiles a document without fragment arguments to the same text and hash as before", () => {
-    const operation = compile(schema, [`fragment Plain on Widget { Name Image(Size: 3) }`, `query Q($Id: String!) { Widget(Id: $Id) { ...Plain } }`]).operations.Q!
+    const operation = compile(schema, [`fragment Plain on Widget { Name Image(Size: 3) }`, `query Q($Id: String!) { Widget(Id: $Id) { ...Plain } }`], { onWarning: () => {} }).operations.Q!
     expect(operation.text).toBe(PLAIN_TEXT)
     expect(operation.hash).toBe(PLAIN_HASH)
   })
 
   it("leaves a fragment without arguments as it is, beside one with them", () => {
     const documents = [thumb, `fragment Plain on Widget { Name ...Thumb @arguments(size: 3) }`, `query Q($Id: String!) { Widget(Id: $Id) { ...Plain } }`]
-    const operation = compile(schema, documents).operations.Q!
+    const operation = compile(schema, documents, { onWarning: () => {} }).operations.Q!
     expect(operation.text).toMatch(/^fragment Plain on Widget \{\n {2}__typename\n {2}Id\n {2}RecordVersion\n {2}Name\n {2}\.\.\.Thumb_[0-9a-f]{8}\n\}/m)
     const widget = operation.selections[0] as import("../src/artifact.js").LinkSelection
     expect(widget.selections.find((selection) => selection.kind === "spread")).toEqual({ kind: "spread", name: "Plain", typeCondition: "Widget", possibleTypes: ["Widget"] })

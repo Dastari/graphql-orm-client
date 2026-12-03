@@ -148,7 +148,7 @@ fragment Row on Slot {
 }`)
   expect(legacy.live.Slot!.thinOperation).toBeUndefined()
   const clock = createTestClock(), streams = createMockStreams()
-  const client = createClient({ network: { execute: async () => ({ data: { Slots: [{ __typename: "Slot", Site: "north", Name: "a", State: "free" }] } }) }, live: { ...clock.live, artifacts: legacy.live, subscribe: streams.subscribe, debounceMs: 0, settleMs: false, onDiagnostic: null } })
+  const client = createClient({ network: { execute: async () => ({ data: { Slots: [{ __typename: "Slot", NodeId: encodeNodeId("Slot", ["north", "a"]), Site: "north", Name: "a", RecordVersion: 1, State: "free" }] } }) }, live: { ...clock.live, artifacts: legacy.live, subscribe: streams.subscribe, debounceMs: 0, settleMs: false, onDiagnostic: null } })
   const query = client.watchQuery(legacy.operations.Page!, {}); query.open(); await clock.tick()
   streams.one("LiveSlot").refuse(); expect(client.live!.status().Slot!.backedOff).toBe(true)
   expect(streams.started).toHaveLength(1)

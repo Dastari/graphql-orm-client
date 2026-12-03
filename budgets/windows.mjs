@@ -1,7 +1,7 @@
 import { createServer } from "node:http"
 import { build } from "esbuild"
 import { WebSocketServer } from "ws"
-import { chromium } from "playwright"
+import { chromium } from "playwright-core"
 import { once } from "node:events"
 
 export async function measureWindows(compiled) {

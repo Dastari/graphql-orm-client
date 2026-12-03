@@ -8,7 +8,7 @@ const { operations, fragments } = compile(schema, [
   'query Dashboard { bad: Widget(Id: "w1") { ...Row } good: LookupName(Text: "good") }',
   'query Other { Widget(Id: "w1") { ...Row } }',
   'fragment Row on Widget { Name RowVersion }',
-], { versions: { Widget: 'RowVersion' } })
+], { versions: { Widget: 'RowVersion' }, onWarning: () => {} })
 const good = { __typename: "Widget", Id: "w1", Name: "retained", RowVersion: 4 }
 const errors = [{ message: "refused", path: ["bad", "Name"] }]
 it.each(["legacy", "preserve-errors"] as const)("actual partial response keeps successful alias (%s)", async partialResults => {

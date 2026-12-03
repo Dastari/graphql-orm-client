@@ -40,6 +40,7 @@ function setup(live: Partial<LiveOptions> = {}, responder?: Parameters<typeof mo
         return subscriptions.subscribe(request, sink)
       },
       debounceMs: 0,
+      onDiagnostic: null,
       ...time.live,
       ...live,
     },
