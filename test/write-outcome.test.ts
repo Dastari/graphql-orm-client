@@ -9,9 +9,15 @@ afterEach(() => { vi.restoreAllMocks() })
 
 it.each([
   [{ data: { UpdateWidget: { Success: true } } }, "confirmed"],
+  [{ data: { updateWidget: { success: true } } }, "confirmed"],
+  [{ data: { updateWidget: { success: false, error: "not found" } } }, "unconfirmed"],
   [{ data: null, errors: [{ message: "denied", extensions: { outcome: "refused" } }] }, "refused"],
   [{ data: null, errors: [{ message: "failed", extensions: { outcome: "failed" } }] }, "failed"],
-  [{ data: null, errors: [{ message: "payload denied", extensions: { outcome: "committed", retryable: false } }] }, "unconfirmed"],
+  [{ data: null, errors: [{ message: "payload denied", extensions: { outcome: "committed", retryable: false } }] }, "confirmed"],
+  [{ data: { UpdateWidget: { Success: true } }, errors: [{ message: "field denied", path: ["UpdateWidget", "Widget"], extensions: { outcome: "committed" } }] }, "confirmed"],
+  [{ data: null, errors: [{ message: "a", extensions: { outcome: "committed" } }, { message: "b", extensions: { outcome: "committed" } }] }, "confirmed"],
+  [{ data: null, errors: [{ message: "a", extensions: { outcome: "committed" } }, { message: "b", extensions: { outcome: "unknown" } }] }, "unconfirmed"],
+  [{ data: null, errors: [{ message: "a", extensions: { outcome: "committed" } }, { message: "b" }] }, "unconfirmed"],
   [{ data: null, errors: [{ message: "denied", extensions: { code: "FORBIDDEN" } }] }, "unconfirmed"],
   [{ data: { UpdateWidget: { Success: false, Error: "Entity not found after update" } } }, "unconfirmed"],
   [{ data: { UpdateWidget: { Success: true } }, errors: [{ message: "field denied", path: ["UpdateWidget", "Widget"] }] }, "unconfirmed"],
@@ -62,12 +68,18 @@ it.each([
   [[coded("FORBIDDEN")], "refused"],
   [[coded("PERSISTED_DOCUMENT_NOT_FOUND")], "refused"],
   [[coded("OPERATION_LIMIT_EXCEEDED")], "refused"],
+  [[coded("INTROSPECTION_DISABLED")], "refused"],
+  [[coded("SUBSCRIPTIONS_NOT_SUPPORTED")], "refused"],
+  [[coded("MUTATION_NOT_ALLOWED_OVER_HTTP_GET")], "refused"],
+  [[coded("REQUEST_TOO_LARGE")], "refused"],
+  [[coded("SUBSCRIPTION_ADMISSION_REQUIRED")], "refused"],
+  [[coded("INPUT_VALIDATION_REQUIRED")], "refused"],
   [[coded("PLAN_EXECUTION_FAILED")], "unconfirmed"],
   [[coded("SUBGRAPH_EXECUTION_FAILURE")], "unconfirmed"],
   [[coded("GATEWAY_TIMEOUT")], "unconfirmed"],
   [[coded("GRAPHQL_VALIDATION_FAILED"), coded("PLAN_EXECUTION_FAILED")], "unconfirmed"],
   [[{ message: "not valid" }], "unconfirmed"],
-  [[coded("FORBIDDEN", { outcome: "committed" })], "unconfirmed"],
+  [[coded("FORBIDDEN", { outcome: "committed" })], "confirmed"],
   [[coded("FORBIDDEN", { outcome: "refused" })], "refused"],
   [[], "unconfirmed"],
 ] as const)("a response with no data key is refused only for pre-execution codes (%j)", async (errors, status) => {
@@ -144,7 +156,7 @@ it.each([
   [{ data: null, errors: [coded("NOT_FOUND")] }, "unconfirmed"],
   [{ data: null, errors: [at("NOT_FOUND", ["UpdateWidget"]), at("INTERNAL_ERROR", ["UpdateWidget"])] }, "unconfirmed"],
   [{ data: null, errors: [at("NOT_FOUND", ["UpdateWidget"]), { message: "no code", path: ["UpdateWidget"] }] }, "unconfirmed"],
-  [{ data: null, errors: [at("NOT_FOUND", ["UpdateWidget"], { outcome: "committed" })] }, "unconfirmed"],
+  [{ data: null, errors: [at("NOT_FOUND", ["UpdateWidget"], { outcome: "committed" })] }, "confirmed"],
   [{ data: null, errors: [at("NOT_FOUND", ["UpdateWidget"], { outcome: "unknown" })] }, "unconfirmed"],
   [{ data: { UpdateWidget: { __typename: "WidgetResult", Success: true } }, errors: [at("NOT_FOUND", ["UpdateWidget", "Entity"])] }, "unconfirmed"],
   // Null propagation can erase a root that committed before a nested field failed.
@@ -160,8 +172,8 @@ it.each([
   })
   expect(result.outcome.status).toBe(status)
   expect(rereads).toBe(status === "unconfirmed" ? 1 : 0)
-  // Without them, a code is no evidence.
-  expect((await client.mutateOutcome(ops.RenameWidget!, {})).outcome.status).toBe("unconfirmed")
+  // Without them, a code is no evidence; explicit outcome: "committed" still confirms.
+  expect((await client.mutateOutcome(ops.RenameWidget!, {})).outcome.status).toBe(status === "confirmed" ? "confirmed" : "unconfirmed")
 })
 
 it.each([

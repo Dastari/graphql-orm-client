@@ -1,5 +1,5 @@
 import { OperationError, type GraphQLErrorLike } from "./client.js"
-import { hadNoResponse } from "./outcome.js"
+import { ERROR_CODE_GROUPS, hadNoResponse, isObj } from "./outcome.js"
 import { HttpError } from "./transport.js"
 
 /**
@@ -7,16 +7,20 @@ import { HttpError } from "./transport.js"
  * codes map to the nearest one, and `unknown` covers a code this version doesn't know and an error with no code. `unknown` is part
  * of the type, so an exhaustive `switch` has to handle it.
  *
- * - `invalid-input`: `INVALID_INPUT`, or the router's `GRAPHQL_VALIDATION_FAILED` (a document that doesn't fit the deployed schema).
- * - `unauthenticated`, `forbidden`, `not-found`, `conflict`, `constraint-violation`, `cursor-invalid`, `page-limit-exceeded`: the
- *   graphql-orm code of the same name. `NOT_FOUND` also means "not visible to this identity". A generated update or delete passed
- *   `ExpectedVersion` answers `conflict` when the record has moved on, and writes nothing.
- * - `limit-exceeded`: the router's `OPERATION_LIMIT_EXCEEDED` or `SUBSCRIPTION_LIMIT_EXCEEDED`.
+ * - `invalid-input`: `INVALID_INPUT`, `SUBSCRIPTION_SELECTION_UNSUPPORTED`, or the router's `GRAPHQL_VALIDATION_FAILED`,
+ *   `SUBSCRIPTIONS_NOT_SUPPORTED`, `MUTATION_NOT_ALLOWED_OVER_HTTP_GET`, and `PERSISTED_DOCUMENT_*` codes.
+ * - `unauthenticated`: `UNAUTHENTICATED`, `SUBSCRIPTION_AUTHORIZATION_CHANGED`, or HTTP 401 with no GraphQL body.
+ * - `forbidden`: `FORBIDDEN`, `STEP_UP_REQUIRED`, `INTROSPECTION_DISABLED`, or HTTP 403 with no GraphQL body.
+ * - `not-found`, `conflict`, `constraint-violation`, `cursor-invalid`, `page-limit-exceeded`: the graphql-orm code of the same
+ *   name. `NOT_FOUND` also means "not visible to this identity". A generated update or delete passed `ExpectedVersion` answers
+ *   `conflict` when the record has moved on, and writes nothing.
+ * - `limit-exceeded`: the router's `OPERATION_LIMIT_EXCEEDED`, `SUBSCRIPTION_LIMIT_EXCEEDED`, or `REQUEST_TOO_LARGE`.
  * - `unavailable`: `SERVICE_UNAVAILABLE` (graphql-orm uses it for retryable database failures, such as SQLite busy), the router's
- *   `SUBGRAPH_UNAVAILABLE` and `SUBSCRIPTION_SCHEMA_RELOAD`, or HTTP 429, 502, 503 or 504 with no GraphQL body.
+ *   `SUBGRAPH_UNAVAILABLE`, `SUBSCRIPTION_SCHEMA_RELOAD`, and `SUBSCRIPTION_REPLAY_RESET`, or HTTP 429, 502, 503 or 504 with no
+ *   GraphQL body.
  * - `internal`: `INTERNAL_ERROR`, or the router's `SUBGRAPH_FAILURE`. graphql-orm masks the cause: the message is "internal error",
  *   and the server logs the rest.
- * - `misconfigured`: `AUTHORIZATION_MISCONFIGURED`.
+ * - `misconfigured`: `AUTHORIZATION_MISCONFIGURED`, `INPUT_VALIDATION_REQUIRED`, or `SUBSCRIPTION_ADMISSION_REQUIRED`.
  * - `outcome-unknown`: a write whose error says the server can't tell whether it committed (`extensions.outcome: "unknown"`).
  * - `network`: no response arrived, because the connection failed or the network's deadline passed. `createHttpNetwork` marks
  *   these; a custom network marks them with `markNoResponse`. For a write, the outcome isn't known.
@@ -45,6 +49,8 @@ export interface ClassifiedError {
   readonly kind: ErrorKind
   /** `extensions.code` as the server sent it, or null. */
   readonly code: string | null
+  /** Machine-readable sub-reason from `extensions.reason` (such as `AUTHORIZED_PAGE_CURSOR_EXPIRED`), or null. */
+  readonly reason: string | null
   readonly message: string
   /** The GraphQL error's path, or null for a pathless or non-GraphQL error. */
   readonly path: readonly (string | number)[] | null
@@ -59,49 +65,49 @@ export interface ClassifiedError {
   readonly writeOutcome: string | null
 }
 
-const CODES: Readonly<Record<string, ErrorKind>> = {
-  INVALID_INPUT: "invalid-input",
-  GRAPHQL_VALIDATION_FAILED: "invalid-input",
-  UNAUTHENTICATED: "unauthenticated",
-  FORBIDDEN: "forbidden",
-  NOT_FOUND: "not-found",
-  CONFLICT: "conflict",
-  CONSTRAINT_VIOLATION: "constraint-violation",
-  CURSOR_INVALID: "cursor-invalid",
-  PAGE_LIMIT_EXCEEDED: "page-limit-exceeded",
-  OPERATION_LIMIT_EXCEEDED: "limit-exceeded",
-  SUBSCRIPTION_LIMIT_EXCEEDED: "limit-exceeded",
-  SERVICE_UNAVAILABLE: "unavailable",
-  SUBGRAPH_UNAVAILABLE: "unavailable",
-  SUBSCRIPTION_SCHEMA_RELOAD: "unavailable",
-  INTERNAL_ERROR: "internal",
-  SUBGRAPH_FAILURE: "internal",
-  AUTHORIZATION_MISCONFIGURED: "misconfigured",
+/** A generated mutation result object carrying `Success`/`success` and optional `ErrorCode`/`errorCode` and `Error`/`error`. */
+export interface MutationResultLike {
+  readonly Success?: boolean | null
+  readonly success?: boolean | null
+  readonly ErrorCode?: string | null
+  readonly errorCode?: string | null
+  readonly Error?: string | null
+  readonly error?: string | null
 }
-const UNAVAILABLE_STATUS = new Set([429, 502, 503, 504])
+
+const CODES = new Map<string, ErrorKind>()
+for (const kind of "not-found conflict constraint-violation cursor-invalid page-limit-exceeded".split(" ") as ErrorKind[])
+  CODES.set(kind.toUpperCase().replace(/-/g, "_"), kind)
+for (const [kind, a, b] of [
+  ...ERROR_CODE_GROUPS,
+  ["unavailable", "SERVICE_UNAVAILABLE SUBGRAPH_UNAVAILABLE SUBSCRIPTION_SCHEMA_RELOAD SUBSCRIPTION_REPLAY_RESET"],
+  ["internal", "INTERNAL_ERROR SUBGRAPH_FAILURE"],
+] as const) for (const code of (b ? a + " " + b : a).split(" ")) CODES.set(code, kind)
+
+const str = (value: unknown): string | null => (typeof value === "string" ? value : null)
+const make = (kind: ErrorKind, message: string, extra?: Partial<ClassifiedError>): ClassifiedError => ({
+  kind,
+  code: null,
+  reason: null,
+  message,
+  path: null,
+  correlationId: null,
+  status: null,
+  writeOutcome: null,
+  ...extra,
+})
 
 function fromGraphQL(error: GraphQLErrorLike): ClassifiedError {
   const extensions = error.extensions ?? {}
-  const code = typeof extensions.code === "string" ? extensions.code : null
-  const outcome = typeof extensions.outcome === "string" ? extensions.outcome : null
-  const kind: ErrorKind = outcome === "unknown" ? "outcome-unknown" : (code !== null && CODES[code]) || "unknown"
-  return {
-    kind,
+  const code = str(extensions.code)
+  const writeOutcome = str(extensions.outcome)
+  return make(writeOutcome === "unknown" ? "outcome-unknown" : (code && CODES.get(code)) || "unknown", error.message, {
     code,
-    message: error.message,
+    reason: str(extensions.reason),
     path: error.path ?? null,
-    correlationId: typeof extensions.correlationId === "string" ? extensions.correlationId : null,
-    status: null,
-    writeOutcome: outcome,
-  }
-}
-
-function plain(kind: ErrorKind, message: string, status: number | null = null): ClassifiedError {
-  return { kind, code: null, message, path: null, correlationId: null, status, writeOutcome: null }
-}
-
-function isGraphQLError(value: unknown): value is GraphQLErrorLike {
-  return typeof value === "object" && value !== null && typeof (value as { message?: unknown }).message === "string" && !(value instanceof Error)
+    correlationId: str(extensions.correlationId),
+    writeOutcome,
+  })
 }
 
 /**
@@ -109,21 +115,35 @@ function isGraphQLError(value: unknown): value is GraphQLErrorLike {
  * or `QueryState.errors`. One entry per GraphQL error, in order, or one for an error that isn't GraphQL. Empty for nothing.
  */
 export function classifyErrors(error: unknown): readonly ClassifiedError[] {
-  if (error === null || error === undefined) return []
-  if (Array.isArray(error)) return error.flatMap((item) => classifyErrors(item))
-  if (error instanceof OperationError)
-    return error.errors.length ? error.errors.map(fromGraphQL) : [plain("unknown", error.message)]
-  if (isGraphQLError(error)) return [fromGraphQL(error)]
-  if (error instanceof HttpError) {
-    const kind: ErrorKind = error.status === 401 ? "unauthenticated" : error.status === 403 ? "forbidden" : UNAVAILABLE_STATUS.has(error.status) ? "unavailable" : "unknown"
-    return [plain(kind, error.message, error.status)]
-  }
-  if (hadNoResponse(error)) return [plain("network", error instanceof Error ? error.message : String(error))]
-  if (error instanceof Error) return [plain(error.name === "AbortError" ? "cancelled" : "unknown", error.message)]
-  return [plain("unknown", String(error))]
+  if (error == null) return []
+  if (Array.isArray(error)) return error.flatMap(classifyErrors)
+  if (error instanceof OperationError && error.errors.length) return error.errors.map(fromGraphQL)
+  const isErr = error instanceof Error
+  if (!isErr && isObj(error) && typeof error.message === "string") return [fromGraphQL(error as unknown as GraphQLErrorLike)]
+  const status = error instanceof HttpError ? error.status : null
+  const kind: ErrorKind = status === 401
+    ? "unauthenticated"
+    : status === 403
+      ? "forbidden"
+      : status === 429 || (status! >= 502 && status! <= 504)
+        ? "unavailable"
+        : hadNoResponse(error)
+          ? "network"
+          : isErr && error.name === "AbortError"
+            ? "cancelled"
+            : "unknown"
+  return [make(kind, isErr ? error.message : String(error), { status })]
 }
 
 /** The first of `classifyErrors(error)`, or null for nothing. */
-export function classifyError(error: unknown): ClassifiedError | null {
-  return classifyErrors(error)[0] ?? null
+export const classifyError = (error: unknown): ClassifiedError | null => classifyErrors(error)[0] ?? null
+
+/**
+ * Classify a generated mutation result object (`#[graphql_entity(mutation_error_codes)]`). Returns `null` for nullish input or
+ * when `Success`/`success` isn't `false`. Otherwise classifies strictly by `ErrorCode`/`errorCode` without parsing message text.
+ */
+export function classifyMutationResult(result: MutationResultLike | null | undefined): ClassifiedError | null {
+  if (!result || (result.Success ?? result.success) !== false) return null
+  const code = str(result.ErrorCode ?? result.errorCode)
+  return make((code && CODES.get(code)) || "unknown", str(result.Error ?? result.error) ?? "", { code })
 }

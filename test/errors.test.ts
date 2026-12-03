@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { OperationError, classifyError, classifyErrors, createHttpNetwork, HttpError, markNoResponse } from "../src/index.js"
+import { OperationError, classifyError, classifyErrors, classifyMutationResult, createHttpNetwork, HttpError, markNoResponse } from "../src/index.js"
 
 const coded = (code: string, extra: Record<string, unknown> = {}) => ({ message: code.toLowerCase(), path: ["Root"], extensions: { code, ...extra } })
 
@@ -17,15 +17,28 @@ describe("classifyError", () => {
     ["SERVICE_UNAVAILABLE", "unavailable"],
     ["INTERNAL_ERROR", "internal"],
     ["AUTHORIZATION_MISCONFIGURED", "misconfigured"],
+    ["STEP_UP_REQUIRED", "forbidden"],
+    ["INPUT_VALIDATION_REQUIRED", "misconfigured"],
+    ["SUBSCRIPTION_ADMISSION_REQUIRED", "misconfigured"],
+    ["SUBSCRIPTION_SELECTION_UNSUPPORTED", "invalid-input"],
+    ["SUBSCRIPTION_AUTHORIZATION_CHANGED", "unauthenticated"],
+    ["SUBSCRIPTION_REPLAY_RESET", "unavailable"],
     // the router's
     ["GRAPHQL_VALIDATION_FAILED", "invalid-input"],
     ["OPERATION_LIMIT_EXCEEDED", "limit-exceeded"],
     ["SUBSCRIPTION_LIMIT_EXCEEDED", "limit-exceeded"],
+    ["REQUEST_TOO_LARGE", "limit-exceeded"],
+    ["INTROSPECTION_DISABLED", "forbidden"],
+    ["SUBSCRIPTIONS_NOT_SUPPORTED", "invalid-input"],
+    ["MUTATION_NOT_ALLOWED_OVER_HTTP_GET", "invalid-input"],
+    ["PERSISTED_DOCUMENT_ID_REQUIRED", "invalid-input"],
+    ["PERSISTED_DOCUMENT_NOT_FOUND", "invalid-input"],
+    ["PERSISTED_DOCUMENT_EXTRACTION_FAILED", "invalid-input"],
     ["SUBGRAPH_UNAVAILABLE", "unavailable"],
     ["SUBSCRIPTION_SCHEMA_RELOAD", "unavailable"],
     ["SUBGRAPH_FAILURE", "internal"],
   ])("%s is %s, keeping the code and path", (code, kind) => {
-    expect(classifyError(coded(code))).toEqual({ kind, code, message: code.toLowerCase(), path: ["Root"], correlationId: null, status: null, writeOutcome: null })
+    expect(classifyError(coded(code))).toEqual({ kind, code, reason: null, message: code.toLowerCase(), path: ["Root"], correlationId: null, status: null, writeOutcome: null })
   })
 
   it("a code it doesn't know, or none, is unknown, and the code is kept as sent", () => {
@@ -39,8 +52,17 @@ describe("classifyError", () => {
     expect(classifyError(coded("INTERNAL_ERROR", { outcome: "committed" }))).toMatchObject({ kind: "internal", writeOutcome: "committed" })
   })
 
-  it("keeps graphql-orm's correlation id", () => {
+  it("keeps graphql-orm's correlation id and reason", () => {
     expect(classifyError(coded("INTERNAL_ERROR", { correlationId: "c-1" }))!.correlationId).toBe("c-1")
+    expect(classifyError(coded("CURSOR_INVALID", { reason: "AUTHORIZED_PAGE_CURSOR_EXPIRED" }))).toMatchObject({
+      kind: "cursor-invalid",
+      code: "CURSOR_INVALID",
+      reason: "AUTHORIZED_PAGE_CURSOR_EXPIRED",
+    })
+    expect(classifyError(coded("CURSOR_INVALID", { reason: "AUTHORIZED_PAGE_CURSOR_KEY_UNAVAILABLE" }))!.reason).toBe(
+      "AUTHORIZED_PAGE_CURSOR_KEY_UNAVAILABLE"
+    )
+    expect(classifyError(coded("CURSOR_INVALID", { reason: 42 }))!.reason).toBeNull()
   })
 
   it("an OperationError gives one entry per GraphQL error, in order", () => {
@@ -76,6 +98,56 @@ describe("classifyError", () => {
     expect(classifyError("text")).toMatchObject({ kind: "unknown", message: "text" })
     expect(classifyError(new DOMException("stopped", "AbortError"))!.kind).toBe("cancelled")
     expect(classifyError(markNoResponse(new TypeError("Failed to fetch")))!.kind).toBe("network")
+  })
+})
+
+describe("classifyMutationResult", () => {
+  it("returns null for nullish or successful results", () => {
+    expect(classifyMutationResult(null)).toBeNull()
+    expect(classifyMutationResult(undefined)).toBeNull()
+    expect(classifyMutationResult({})).toBeNull()
+    expect(classifyMutationResult({ Success: true })).toBeNull()
+    expect(classifyMutationResult({ success: true })).toBeNull()
+    expect(classifyMutationResult({ Success: true, ErrorCode: "CONFLICT", Error: "ignored" })).toBeNull()
+  })
+
+  it("classifies PascalCase and camelCase failure results strictly by ErrorCode/errorCode", () => {
+    expect(classifyMutationResult({ Success: false, ErrorCode: "CONFLICT", Error: "stale version" })).toEqual({
+      kind: "conflict",
+      code: "CONFLICT",
+      reason: null,
+      message: "stale version",
+      path: null,
+      correlationId: null,
+      status: null,
+      writeOutcome: null,
+    })
+    expect(classifyMutationResult({ success: false, errorCode: "STEP_UP_REQUIRED", error: "mfa needed" })).toEqual({
+      kind: "forbidden",
+      code: "STEP_UP_REQUIRED",
+      reason: null,
+      message: "mfa needed",
+      path: null,
+      correlationId: null,
+      status: null,
+      writeOutcome: null,
+    })
+    expect(classifyMutationResult({ Success: false, ErrorCode: "CUSTOM_CODE", Error: "custom" })).toMatchObject({
+      kind: "unknown",
+      code: "CUSTOM_CODE",
+      message: "custom",
+    })
+    // Never parses message text when ErrorCode/errorCode is missing or null.
+    expect(classifyMutationResult({ Success: false, ErrorCode: null, Error: "NOT_FOUND: Entity not found" })).toMatchObject({
+      kind: "unknown",
+      code: null,
+      message: "NOT_FOUND: Entity not found",
+    })
+    expect(classifyMutationResult({ success: false })).toMatchObject({
+      kind: "unknown",
+      code: null,
+      message: "",
+    })
   })
 })
 

@@ -206,7 +206,7 @@ describe("graphqlWsTransport and an authentication close", () => {
     const inner = createMockStreams({ schema })
     const ws: GraphQLWsClientLike = {
       subscribe: (payload, sink) =>
-        inner.subscribe({ kind: "subscription", name: payload.operationName ?? "", text: payload.query, hash: "", variables: payload.variables ?? {} }, sink),
+        inner.subscribe({ kind: "subscription", name: payload.operationName ?? "", text: payload.query ?? "", hash: "", variables: payload.variables ?? {} }, sink),
       terminate: () => {},
       on: (event, listener) => {
         handlers.set(event, [...(handlers.get(event) ?? []), listener])
