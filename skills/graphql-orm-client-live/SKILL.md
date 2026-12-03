@@ -43,12 +43,16 @@ same order and with loaded pages kept. A count or generated aggregate of a live 
 - **After a burst:** graphql-orm-router before 0.9.0 can drop frames under a burst with no signal (graphql-orm#359), so after at least 32 events on a type settle,
   the queries holding it read once more. That's one extra read per burst per query, coalesced across types. `live.burstRead` adjusts or turns it off.
   From router 0.9.0 a drop ends the streams with `SUBSCRIPTION_CONTINUITY_LOST`, and they restart and read on their own.
-- **First load:** a query reads once more after its records first gain a stream (`live.settleMs`, 250 ms), because nothing acknowledges a
-  subscribe. This narrows the gap between read and subscribe, and can't close it. `settleMs: false` removes the extra read.
-- **Ended streams** restart by themselves and re-read, whatever ended them, backing off to about once a minute. A reconnected socket
-  re-reads as well.
+- **First load:** a query reads once more after its records first gain a stream (`live.settleMs`, 250 ms), because older servers don't
+  acknowledge a subscribe. On services with `changed_started = true`, the compiler passes `Started: true` and selects `Started` so
+  admission confirms immediately (`unconfirmed` → `live`). `settleMs: false` removes the extra confirming read.
+- **Ended streams and replay:** ended streams restart by themselves and re-read, whatever ended them, backing off to about once a minute.
+  On services with `changed_replay = true` and `changed_started = true`, the client tracks each stream's `Cursor` and resumes with `After`
+  on reconnect/restart (skipping full refetch when every active stream for the type resumes); `SUBSCRIPTION_REPLAY_RESET` clears the cursor
+  and refetches. Otherwise a reconnected socket re-reads open live queries automatically.
 - **Refused streams** wait about five minutes and poll meanwhile (`polling.liveFallbackMs`, 30 s), then work with no reload once the server
-  accepts them. `live.refusalBackoff` changes this.
+  accepts them. `live.refusalBackoff` changes this. Full streams refused with `INVALID_INPUT` or `SUBSCRIPTION_SELECTION_UNSUPPORTED` switch
+  automatically to keys-only thin streams with holder re-reads (passing `clientMetadata` keeps non-carried fields out at build time).
 - **A socket closed for authentication** (close code 4401, the router's answer to an expired or invalid bearer, or 4403) stops every
   stream: nothing reconnects with credentials that can't work. Every type holding records reports reason `unauthenticated` with `code`
   `"4401"` or `"4403"`, and polls meanwhile. Send the user to sign in or renew the token, make graphql-ws's `connectionParams` return the
@@ -58,8 +62,9 @@ same order and with loaded pages kept. A count or generated aggregate of a live 
 
 ## Limits to design around
 
-- **Deletes:** a direct delete reaches subscribers only if the host grants `RowPolicy::can_read_deleted_preimage`. Without it the server sends
-  nothing, so a list corrects on its next event or poll. Don't promise instant deletes where nothing polls.
+- **Deletes:** a direct delete reaches subscribers when the host enables `key_only_deletes` (sending `DELETED` with `Entity: null` and
+  `Id`/`Key`) or grants `RowPolicy::can_read_deleted_preimage`. Without either, the server sends nothing, so a list corrects on its next
+  event or poll. Don't promise instant deletes where nothing polls.
 - `DELETED` removes the record, except with change kind `PROPAGATED`: a child went, the record stays, and its queries read again.
 - A record can disappear under a mounted component: see "Deleted rows" in the data skill.
 - A write made around the ORM (in-memory state, raw SQL) sends no event. Record the gap instead of adding a hand-written subscription.
@@ -74,8 +79,8 @@ same order and with loaded pages kept. A count or generated aggregate of a live 
 
 | State | Meaning |
 | --- | --- |
-| `live` | An event has arrived on an open stream |
-| `unconfirmed` | Open, with no event yet. A quiet stream looks the same as an unanswered one |
+| `live` | An event or a `Started: true` signal (`changed_started`) has arrived on an open stream |
+| `unconfirmed` | Open, with no event or `Started` signal yet. Without `changed_started`, a quiet stream looks the same as an unanswered one |
 | `connecting` | Starting, or restarting |
 | `polling` | No stream right now, and a poll keeps it fresh. `pollMs` says how often |
 | `refused`, `unavailable` | Nothing keeps it fresh. `reason` and `code` say why |
@@ -105,9 +110,9 @@ graphql-orm-router 0.11.0 and later refuse introspection unless their configurat
 
 | Verdict | Meaning | Exit |
 | --- | --- | --- |
-| `admitted` | An event arrived | 0 |
-| `not-refused` | No error and no event | 0; 1 with `--strict` |
-| `fallback-admitted`, `fallback-not-refused` | The full selection was refused, and keys only works. Every event then means a re-read | 0; the second is 1 with `--strict` |
+| `admitted` | An event or `Started: true` (`changed_started`) arrived | 0 |
+| `not-refused` | No error and no event (servers without `changed_started`) | 0; 1 with `--strict` |
+| `fallback-admitted`, `fallback-not-refused` | The full selection was refused (`INVALID_INPUT` or `SUBSCRIPTION_SELECTION_UNSUPPORTED`), and keys only works. Every event then means a re-read | 0; the second is 1 with `--strict` |
 | `refused <code>` | The server said no | 1 |
 | `polling` | No `Changed` subscription, and every live fragment on the type polls by design: `@poll(reason)`, or live only through `live: "default"` | 0 |
 | `missing` | A `@live` fragment with no `Changed` subscription and no `@poll(reason)`, or a stream the served schema lacks | 1 |
@@ -120,7 +125,7 @@ Then, in the running application:
 2. Does the server send `Changed` for that write? It has to go through the ORM, and a change on a child needs `propagate_change = "up"`.
 3. Is an older poll result overwriting a newer event? That needs a record version.
 4. Reasons worth knowing:
-   - `selection-refused`: the server refused the full selection, so this client uses keys only and re-reads on every event.
+   - `selection-refused`: the server refused the full selection (`SUBSCRIPTION_SELECTION_UNSUPPORTED` or `INVALID_INPUT`), so this client uses keys only and re-reads on every event. Supplying `clientMetadata` avoids this at build time.
    - `over-cap`: too many streams. The router allows 32 operations per connection by default, and open streams stay while the rest poll.
    - `identity-mismatch`: a server `NodeId` doesn't match the key fields in any order, so no stream opens and the query polls.
    - `list-key-required`, `list-streams-disabled`: this list polls. `list-refresh-truncated`: its loaded tail may be stale.

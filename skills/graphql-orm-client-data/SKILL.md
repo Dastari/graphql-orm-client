@@ -238,22 +238,27 @@ expect(client.live.status().Ticket.subscriptions).toBe(1)
 - Use `client.mutateOutcome`, or `commitOutcome` from `useMutation`, when the UI must tell the user whether a write happened. Status is
   `confirmed`, `refused`, `failed` or `unconfirmed`. `mutate` and `commit` are unchanged. A write is never retried: pass `reconcile` to
   read the record again after an `unconfirmed` one, and call again yourself after step-up authentication. A write confirms when
-  every root has `Success: true` and there are no errors; for a mutation with no `Success` field, pass `confirm: data => ...` naming
+  every root has `Success: true` (or camelCase `success: true`) and there are no errors, or when every error carries
+  `extensions.outcome: "committed"` (`"refused"` and `"failed"` map directly; on router 0.20.0+, keep default
+  `maskSubgraphErrors: "all"` or subgraph `extensions.outcome` is stripped). For a mutation with no `Success` field, pass `confirm: data => ...` naming
   what your schema guarantees (say, a non-null root, but only for a result with no `Success` or `Error` field). It's never asked
   about a response with errors. Pass `refusedCodes` (for example `["NOT_FOUND", "CONFLICT"]`) for codes your server sends only when
   nothing was written; a write reads as `refused`, without a re-read, only when every root field the mutation selects is null with
-  its own such error at that root's path. A nested error, a pathless one, or a root with no error of its own stays `unconfirmed`. A response with no `data` is `refused` only for parse, validation, auth, persisted-document and limit codes: a router
+  its own such error at that root's path. A nested error, a pathless one, or a root with no error of its own stays `unconfirmed`. A response with no `data` is `refused` when `extensions.outcome: "refused"` is present (router 0.17.0+ `refusalOutcome: true`) or for known pre-execution parse, validation, auth, persisted-document, limit and misconfiguration codes: a router
   can answer a failure after a commit without `data`.
 - To decide what to do about a failure, use `classifyError(error)`, never the message text. Pass it `query.error`, what `commit`
   rejected with, or `query.errors`. Switch on `kind`: `conflict` (a stale `ExpectedVersion`: reload the record), `cursor-invalid`
-  (start the list again), `not-found`, `unauthenticated`, `forbidden`, `unavailable` (try later), `network` (no response: for a
+  (start the list again; `reason` carries `extensions.reason` such as `AUTHORIZED_PAGE_CURSOR_EXPIRED`), `not-found`, `unauthenticated`, `forbidden`, `unavailable` (try later), `network` (no response: for a
   write the outcome isn't known), `internal` (the server masked the cause; quote `correlationId`), `cancelled`, and `unknown`, which
-  every switch must handle. A generated update or delete of a missing row isn't an error: check `Success` on its result.
+  every switch must handle. A generated update or delete of a missing row isn't a top-level error: it answers `Success: false`
+  (or `success: false`). On services with `mutation_error_codes`, pass the result object to `classifyMutationResult(result)` to
+  classify `ErrorCode`/`errorCode` without parsing message text; otherwise check `Success`.
 - A failed refetch keeps the rows already shown: `status` is `error`, `error` is set, and `data` is the last good result. Show the
   error beside the rows, not instead of them. Don't render a failed read as an empty list.
 - Use `errorsAtPath(errors, ["alias"])` to show one refused root or alias beside the rest of the response. Set
   `partialResults: "preserve-errors"` on the client so a refused field doesn't overwrite a good stored value with null. A
   response's data and its errors reach the query state in one change, so a render never sees new data without its errors.
+  Note that from router 0.17.0, nested `@authenticated` / `@requiresScopes` checks fail closed with no `data` rather than returning partial data.
 - A response that leaves out a selected field logs a warning outside production, naming the operation, type, record and key. Fix the
   server or gateway, or regenerate; don't paper over it with a default. `createClient({ missingFields: "error" })` reports it in
   `errors` at that path instead (code `RESPONSE_FIELD_MISSING`).
@@ -267,15 +272,18 @@ A query passed `pollMs` declares why: `query Name @poll(reason: "...") { ... }`.
 
 - `readAll(client, Query, variables, { limit, pageSize?, signal? })`, from `graphql-orm-client/read-all`, returns `{ rows, total, truncated }`, for one root `@connection` selecting
   `PageInfo { TotalCount }`. The limit is required, and a missing total throws. It's a one-time read: watch a root for freshness.
-- Aliased counts, several counts in one document, and generated aggregates stay current like lists, on types the project made live. An aggregate whose
-  source entity the schema can't establish isn't covered: poll it.
+- Aliased counts, several counts in one document, and generated aggregates stay current like lists, on types the project made live. When the
+  service enables `aggregate_source = true`, the compiler reads the source entity directly from `<Entity>AggregateResultRow.SourceEntity`;
+  otherwise it matches a unique connection input. An aggregate whose source entity the schema can't establish isn't covered: poll it.
 - A record can disappear under a mounted component. `useFragment(Fragment, ref, { deleted: "null" })` types that as `D | null`, so handle null before
   reading fields. `store: { deletedRecords: "omit" }` drops missing rows from lists while the query re-reads. Both are opt-in.
 
 
 ## Lifetime
 
-Declare generator `lifetimes` only when the service guarantees the field's meaning and format.
+Declare generator `lifetimes` only when the service guarantees the field's meaning and format
+(`unix-seconds`, `unix-milliseconds`, `rfc3339`, or `sqlite-utc` with optional fractional seconds),
+or supply `clientMetadata` (`GraphqlClientMetadata` v1) to populate them automatically.
 Regenerate to adopt. Handle `QueryState.lifetime` (`expired` or `unknown`); unknown time values
 are not proved valid. Formats and diagnostics are in the installed design.
 
@@ -304,7 +312,10 @@ installFreshness(client, { staleMs: { Ticket: 60_000 } })
 ## Persistence
 
 Use `persistClient` from `graphql-orm-client/persistence` only with an explicit identity key, generated
-`schemaHash` (enable generator `persistence: true`) and a deployment revision in `serverRelease`. Await `ready` before starting reads; show
+`schemaHash` (enable generator `persistence: true`) and a deployment revision in `serverRelease`
+(`onInterpretation` on `createHttpNetwork` and `graphqlWsTransport` surfaces the router's
+`graphql-orm-interpretation` / `graphqlOrmInterpretation` fingerprint to detect server semantic changes).
+Await `ready` before starting reads; show
 `QueryState.stale` until a network write confirms restored data. Dispose the client before an identity
 change. Sensitive operations and no-store mutation results are excluded automatically.
 Adapter, budget and failure behaviour are in the installed design.
@@ -318,6 +329,9 @@ Adapter, budget and failure behaviour are in the installed design.
 
 For repeated singular relations, use
 `Vendor @batch(foreignKey: "VendorId", root: "Vendors", key: "Id") { ...VendorBadge }`.
+When `clientMetadata` (`GraphqlClientMetadata` v1) provides single-field batchable, filterable relationship
+metadata, you can omit `foreignKey` and `key` (`@batch(root: "Vendors")`), and the compiler rejects
+non-batchable relations at build time.
 Install `installRelationBatching(client)` from `graphql-orm-client/relations` before opening
 queries and regenerate. With no `document`, as when rendering on a server, nothing is sent and the relation stays
 `pending`. Supply the schema's actual mapping and list root. Keep the limit
