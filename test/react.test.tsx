@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { act, render, screen } from "@testing-library/react"
 import { StrictMode } from "react"
-import { describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createClient } from "../src/client.js"
 import { ClientProvider, useFragment, useFragmentList, useQuery } from "../src/react/index.js"
 import { widget, catalog, frags, mockNetwork, ops } from "./fixtures.js"
+
+beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}) })
+afterEach(() => { vi.restoreAllMocks() })
 
 type CatalogData = { Widgets: { Edges: { Cursor: string; Node: object }[] } }
 type Row = { Name: string; StockState: string }

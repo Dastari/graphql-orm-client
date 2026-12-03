@@ -1,10 +1,12 @@
-import type { Selection } from "./artifact.js"
-import type { Client, QueryStatus } from "./client.js"
+import type { OperationArtifact, Selection } from "./artifact.js"
+import type { Client, ExecuteOptions, QueryStatus } from "./client.js"
+import type { QueryResource } from "./client/query-resource.js"
 import type { ReadCause } from "./health.js"
 import type { LiveManager } from "./live.js"
 import { stableStringify, type Variables } from "./store/arguments.js"
 import type { LifetimeState } from "./store/lifetime.js"
 import { readSelections } from "./store/read.js"
+import type { Store } from "./store/store.js"
 
 /**
  * Why a query was read. Every `ReadCause`, and two the client counts as `stale`:
@@ -158,8 +160,80 @@ export function inspect(client: Client, options: InspectorOptions = {}): Inspect
   return inspector
 }
 
-type OnEvent = LiveManager["onEvent"]
-type ExecuteResponse = Client["executeResponse"]
+type WatchedResource = QueryResource<unknown>
+
+/**
+ * Compile-time contract for the internal members this inspector reads or wraps across `Client`, `LiveManager`, `Store`, and
+ * `QueryResource`. Every field is indexed directly from its real class so `tsc` fails if any internal name or signature changes,
+ * while keeping the main bundle free of inspector hooks.
+ */
+interface ClientInternals {
+  executeResponse: Client["executeResponse"]
+  readonly resources: Client["resources"]
+  readonly unopened: Client["unopened"]
+}
+
+interface LiveInternals {
+  onEvent: LiveManager["onEvent"]
+  readonly active: LiveManager["active"]
+  readonly artifacts: LiveManager["artifacts"]
+}
+
+interface StoreInternals {
+  readonly records: Store["records"]
+  readonly retained: Store["retained"]
+}
+
+interface QueryResourceInternals {
+  readonly key: WatchedResource["key"]
+  readonly artifact: WatchedResource["artifact"]
+  readonly users: WatchedResource["users"]
+  readonly polling: WatchedResource["polling"]
+  readonly getState: WatchedResource["getState"]
+  readonly needsEventReread: WatchedResource["needsEventReread"]
+  cancelRereads: WatchedResource["cancelRereads"]
+}
+
+type PatchableContract<T> =
+  T extends Client ? Pick<ClientInternals, "executeResponse"> :
+  T extends LiveManager ? Pick<LiveInternals, "onEvent"> :
+  T extends WatchedResource ? Pick<QueryResourceInternals, "cancelRereads"> :
+  never
+
+type AssertTrue<T extends readonly true[]> = T
+
+/** Compile-time verification that the internal maps/fields still carry the shapes this inspector depends on. */
+type _InternalContractCheck = AssertTrue<[
+  ClientInternals["resources"] extends ReadonlyMap<string, WatchedResource> ? true : false,
+  ClientInternals["unopened"] extends ReadonlyMap<string, WeakRef<WatchedResource>> ? true : false,
+  StoreInternals["records"] extends ReadonlyMap<string, { readonly __id: string; readonly __typename: string; readonly fields: ReadonlyMap<string, unknown> }> ? true : false,
+  StoreInternals["retained"] extends ReadonlyMap<string, { readonly selector: { readonly selections: readonly Selection[]; readonly variables: Variables }; readonly count: number }> ? true : false,
+  LiveInternals["active"] extends ReadonlyMap<string, { readonly subscriptions: ReadonlyMap<string, unknown>; readonly coverage: ReadonlyMap<string, ReadonlySet<string>> }> ? true : false,
+  LiveInternals["artifacts"] extends Readonly<Record<string, { readonly operation: { readonly name: string }; readonly thinOperation?: { readonly name: string } }>> ? true : false,
+  WatchedResource extends QueryResourceInternals ? true : false,
+]>
+
+function patchInternal<T extends Client | LiveManager | WatchedResource, K extends keyof PatchableContract<T> & string>(
+  target: T,
+  key: K,
+  wrap: (original: PatchableContract<T>[K], restore: () => boolean) => PatchableContract<T>[K]
+): () => boolean {
+  const box = Object(target)
+  const hasOwn = Object.hasOwn(box, key)
+  const original: PatchableContract<T>[K] = box[key]
+  const ref = new WeakRef(box)
+  let wrapper!: PatchableContract<T>[K]
+  const restore = () => {
+    const current = ref.deref()
+    if (!current || current[key] !== wrapper) return false
+    if (hasOwn) current[key] = original
+    else delete current[key]
+    return true
+  }
+  wrapper = wrap(original, restore)
+  box[key] = wrapper
+  return restore
+}
 
 /** Kept as fields of one object, so a test can search everything it holds. */
 class StoreInspector implements Inspector {
@@ -178,44 +252,36 @@ class StoreInspector implements Inspector {
   private link: { inspector: StoreInspector | null } = { inspector: this }
   /** Operation names by selections, for queries no longer open. */
   private names = new WeakMap<readonly Selection[], string>()
-  private detach: (() => void)[] = []
+  private detach = new Set<() => void>()
 
   constructor(client: Client, private readonly maxReads: number, private readonly forget: () => void) {
     this.client = client
-    const target = client as unknown as { executeResponse: ExecuteResponse }
-    const own = Object.prototype.hasOwnProperty.call(client, "executeResponse") ? target.executeResponse : undefined
-    const original = target.executeResponse
     const link = this.link
     // Only arguments pass through here; the response goes back to the caller untouched.
-    const wrapper = function (this: Client, artifact, variables, options = {}) {
-      if (artifact.kind === "query" && !artifact.sensitive) link.inspector?.started(artifact, variables, options.readCause ?? "manual", options.beforeSend !== undefined)
-      return original.call(this, artifact, variables, options)
-    } as ExecuteResponse
-    target.executeResponse = wrapper
-    this.detach.push(() => {
-      if (target.executeResponse !== wrapper) return
-      if (own) target.executeResponse = own
-      else delete (target as { executeResponse?: ExecuteResponse }).executeResponse
-    })
-    const live = client.live as unknown as { onEvent: OnEvent } | null
-    if (live) {
-      const onEvent = live.onEvent
-      const tap: OnEvent = (holders, typename, stale, fragments) => {
-        link.inspector?.marked(holders, typename, stale, fragments)
-        onEvent(holders, typename, stale, fragments)
-      }
-      live.onEvent = tap
-      this.detach.push(() => {
-        if (live.onEvent === tap) live.onEvent = onEvent
-      })
-    }
-    const unobserve = client.store.observeWrites(
-      (changed) => {
-        if (this.listeners.size) this.emit({ type: "write", ids: [...changed] })
-      },
-      () => this.stop()
+    this.detach.add(
+      patchInternal(client, "executeResponse", (original) =>
+        function <T = unknown, V extends Variables = Variables>(this: Client, artifact: OperationArtifact<T, V>, variables: V, options: ExecuteOptions = {}) {
+          if (artifact.kind === "query" && !artifact.sensitive) link.inspector?.started(artifact, variables, options.readCause ?? "manual", options.beforeSend !== undefined)
+          return (original<T, V>).call(this, artifact, variables, options)
+        }
+      )
     )
-    this.detach.push(unobserve)
+    if (client.live) {
+      this.detach.add(
+        patchInternal(client.live, "onEvent", (onEvent) => (holders, typename, stale, fragments) => {
+          link.inspector?.marked(holders, typename, stale, fragments)
+          onEvent(holders, typename, stale, fragments)
+        })
+      )
+    }
+    this.detach.add(
+      client.store.observeWrites(
+        (changed) => {
+          if (this.listeners.size) this.emit({ type: "write", ids: [...changed] })
+        },
+        () => this.stop()
+      )
+    )
   }
 
   get active(): boolean {
@@ -223,7 +289,7 @@ class StoreInspector implements Inspector {
   }
 
   /** A query read started. `reread`: a re-read a query scheduled itself (it carries `beforeSend`), not a refetch, poll or page. */
-  private started(artifact: { readonly name: string; readonly hash: string; readonly selections: readonly Selection[] }, variables: Variables, sent: ReadCause, reread: boolean): void {
+  private started(artifact: Pick<OperationArtifact, "name" | "hash" | "selections">, variables: Variables, sent: ReadCause, reread: boolean): void {
     try {
       const client = this.client
       if (!client) return
@@ -252,7 +318,9 @@ class StoreInspector implements Inspector {
   /** An event reached `holders`: note which of them the client will read again, and why, as its own handler decides. */
   private marked(holders: ReadonlySet<string>, typename: string, stale: boolean, fragments: readonly string[]): void {
     try {
-      for (const resource of this.client?.["resources"].values() ?? []) {
+      const client = this.client
+      if (!client) return
+      for (const resource of client["resources"].values()) {
         if (resource.users === 0 || !holders.has(resource.key) || !resource.needsEventReread(typename, stale, fragments)) continue
         if (this.marks.has(resource.key)) continue
         this.marks.set(resource.key, { cause: resource.artifact.lists?.includes(typename) ? "list" : "event", typename })
@@ -264,18 +332,26 @@ class StoreInspector implements Inspector {
   }
 
   /** Queries whose close this inspector watches. */
-  private closing = new WeakSet<object>()
+  private closing = new WeakSet<WatchedResource>()
 
-  /** Drop a query's mark when it closes: closing cancels the re-read the mark was for. Once per query; passes through after detach. */
-  private onClose(resource: { readonly key: string; cancelRereads(): void }): void {
+  /** Drop a query's mark when it closes: closing cancels the re-read the mark was for. Restores on close or detach. */
+  private onClose(resource: WatchedResource): void {
     if (this.closing.has(resource)) return
     this.closing.add(resource)
     const link = this.link
-    const cancel = resource.cancelRereads
-    resource.cancelRereads = function (this: unknown) {
-      link.inspector?.marks.delete(resource.key)
-      return cancel.call(this)
-    }
+    const key = resource.key
+    this.detach.add(
+      patchInternal(resource, "cancelRereads", (cancel, restore) =>
+        function (this: WatchedResource) {
+          link.inspector?.marks.delete(key)
+          if (restore()) {
+            link.inspector?.closing.delete(this)
+            link.inspector?.detach.delete(restore)
+          }
+          return cancel.call(this)
+        }
+      )
+    )
   }
 
   private emit(event: InspectorEvent): void {
@@ -315,7 +391,10 @@ class StoreInspector implements Inspector {
     if (!client) return []
     const store = client.store
     const watched = new Map<string, { readonly status: QueryStatus; readonly pollMs: number | null }>()
-    const resources = [...client["resources"].values(), ...[...client["unopened"].values()].map((ref) => ref.deref())]
+    const resources: (WatchedResource | undefined)[] = [
+      ...client["resources"].values(),
+      ...[...client["unopened"].values()].map((ref) => ref.deref()),
+    ]
     for (const resource of resources) {
       if (!resource) continue
       this.names.set(resource.artifact.selections, resource.artifact.name)
@@ -394,7 +473,7 @@ class StoreInspector implements Inspector {
   private stop(): void {
     if (!this.client) return
     for (const detach of this.detach) detach()
-    this.detach = []
+    this.detach.clear()
     this.link.inspector = null
     this.client = null
     this.forget()

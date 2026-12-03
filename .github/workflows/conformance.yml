@@ -22,8 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         # 0.90.1 and 0.94.0 bracket router 0.8.1 (0.91.1 behaves as 0.90.1, 0.93.0 as 0.94.0); 0.126.0 carries router 0.11.0,
-        # which turned introspection off by default; 0.170.0 is the current release, with router 0.15.5.
-        graphql-orm: [graphql-orm-v0.90.1, graphql-orm-v0.94.0, graphql-orm-v0.126.0, graphql-orm-v0.170.0]
+        # which turned introspection off by default; 0.261.0 carries router 0.23.0 (build-time case env vars, refusalOutcome).
+        graphql-orm: [graphql-orm-v0.90.1, graphql-orm-v0.94.0, graphql-orm-v0.126.0, graphql-orm-v0.261.0]
     env:
       GRAPHQL_ORM_TAG: ${{ matrix.graphql-orm }}
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -49,7 +49,19 @@ jobs:
           key: ${{ matrix.graphql-orm }}
       - run: df -h "$RUNNER_TEMP"
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec playwright-core install --with-deps chromium firefox webkit
+      - name: Get playwright-core version
+        id: playwright-version
+        run: |
+          echo "version=$(node -p 'require("./node_modules/playwright-core/package.json").version')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-chromium-firefox-webkit-${{ steps.playwright-version.outputs.version }}
+      - if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: pnpm exec playwright-core install --with-deps chromium firefox webkit
+      - if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: pnpm exec playwright-core install-deps chromium firefox webkit
       - run: pnpm check
       - run: pnpm build
       - run: pnpm conformance

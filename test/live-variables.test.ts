@@ -92,7 +92,7 @@ describe("a live fragment whose field takes an operation variable", () => {
     const nested = ["fragment Label on Foo { Label(Locale: $loc) }", "fragment FooR on Foo @live { Name ...Label }", "query R($loc: String) { Foos { ...FooR } }"]
     expect(() => compile(schema, nested, { liveSelection: "as-written" })).toThrow("Fragment FooR is live, but Foo.Label (in fragment Label) takes the operation variable $loc")
     // A directive on a spread or an inline fragment, possible with conditionalDirectives: "legacy", is named too.
-    const legacy = { liveSelection: "as-written", conditionalDirectives: "legacy" } as const
+    const legacy = { liveSelection: "as-written", conditionalDirectives: "legacy", onWarning: () => {} } as const
     const spread = ["fragment Label on Foo { Label }", "fragment FooS on Foo @live { Name ...Label @include(if: $show) }", "query S($show: Boolean!) { Foos { ...FooS } }"]
     expect(() => compile(schema, spread, legacy)).toThrow("Fragment FooS is live, but the spread ...Label uses the operation variable $show")
     const inline = ["fragment FooI on Foo @live { Name ... on Foo @skip(if: $hide) { Label } }", "query I($hide: Boolean!) { Foos { ...FooI } }"]

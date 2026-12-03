@@ -36,6 +36,7 @@ describe("compile", () => {
     const again = compile(schema, documents, {
       keys: { Slot: ["Site", "Name"], PageInfo: null },
       versions: { Widget: "RowVersion" },
+      onWarning: () => {},
     })
     expect(again.operations.CatalogPage!.hash).toBe(ops.CatalogPage.hash)
     expect(ops.CatalogPage.hash).toMatch(/^[0-9a-f]{64}$/)

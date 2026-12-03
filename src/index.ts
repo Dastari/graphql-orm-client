@@ -55,7 +55,7 @@ export type {
 export type { ReadAllRow } from "./read-all.js"
 export { DEFAULT_READ_DEADLINE_MS, HttpError, createHttpNetwork, graphqlWsSubscribe, graphqlWsTransport } from "./transport.js"
 export type { ReadCause, LiveDiagnostic, LiveHealth, LiveReason, LiveSocketState, LiveState, LiveTypeHealth } from "./health.js"
-export type { GraphQLWsClientLike, HttpNetworkOptions } from "./transport.js"
+export type { GraphQLWsClientLike, GraphQLWsTransportOptions, HttpNetworkOptions, PersistedDocumentMode } from "./transport.js"
 export { decodeNodeId, encodeNodeId } from "./node-id.js"
 export type { KeyPart, NodeId } from "./node-id.js"
 export { ROOT_ID, Store } from "./store/store.js"
@@ -63,8 +63,8 @@ export type { PublishInfo, Selector, Snapshot, StoreOptions } from "./store/stor
 
 export type { EphemeralOptions, EphemeralState, EphemeralStream, StreamSequence } from "./ephemeral.js"
 export { markNoResponse, markNotSent } from "./outcome.js"
-export { classifyError, classifyErrors } from "./errors.js"
-export type { ClassifiedError, ErrorKind } from "./errors.js"
+export { classifyError, classifyErrors, classifyMutationResult } from "./errors.js"
+export type { ClassifiedError, ErrorKind, MutationResultLike } from "./errors.js"
 export type { WriteOutcome, WriteStatus } from "./outcome.js"
 
 export { errorsAtPath } from "./partial.js"

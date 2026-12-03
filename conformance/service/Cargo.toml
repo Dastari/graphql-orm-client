@@ -19,6 +19,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [features]
 # Set by the runner for graphql-orm 0.143.0 and later.
 root-field-names = []
+# Set by the runner for graphql-orm 0.221.0 and later.
+modern-orm = []
 
 [profile.dev]
 debug = 0

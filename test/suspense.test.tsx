@@ -13,6 +13,7 @@ beforeEach(() => {
   logged = []
   expected = []
   vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(" ")) })
+  vi.spyOn(console, "warn").mockImplementation(() => {})
 })
 afterEach(() => {
   cleanup()

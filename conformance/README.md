@@ -24,13 +24,12 @@ as an additional guard. The package's `files` allowlist excludes this directory.
 
 The default fixture uses git tag `graphql-orm-v0.90.1` (revision `adfa608d`) and its
 router 0.8.1. `service/Cargo.lock` pins its dependencies. `GRAPHQL_ORM_TAG` controls
-both dependencies and the router; the runner creates a variant manifest and resolves
-a new lock outside the repository for another tag. It reads the router version from what it installed and passes it to the suite as `ROUTER_VERSION`,
-so assertions that differ by router version say which they expect. Adding a workflow matrix entry
+both dependencies and the router (supporting both `graphql-orm-v*` and `workspace-*` tags); the runner creates a variant manifest and resolves
+a new lock outside the repository for another tag. It reads the resolved `graphql-orm` crate version from `Cargo.lock` (`GRAPHQL_ORM_VERSION`) and the router version from what it installed (`ROUTER_VERSION`),
+so assertions that differ by ORM or router version compare real semver versions. Adding a workflow matrix entry
 runs that version against the same assertions; changed behaviour fails explicitly.
-CI runs `graphql-orm-v0.90.1` and `v0.94.0` (router 0.8.1), `v0.126.0` (router 0.11.0) and `v0.170.0` (router 0.15.5, the
-current release on 2026-11-17). Do not describe another version as verified before running it. 0.91.1 and 0.93.0 left the matrix
-when 0.170.0 joined it: 0.91.1 behaves as 0.90.1 where the suite separates them (a stream selecting `NodeId` is refused, and a child
+CI runs `graphql-orm-v0.90.1` and `v0.94.0` (router 0.8.1), `v0.126.0` (router 0.11.0) and `v0.261.0` (router 0.23.0). Do not describe another version as verified before running it. 0.91.1 and 0.93.0 left the matrix
+when 0.170.0 joined it, and 0.170.0 was replaced by 0.261.0: 0.91.1 behaves as 0.90.1 where the suite separates them (a stream selecting `NodeId` is refused, and a child
 delete sends its parent nothing), and 0.93.0 as 0.94.0. 0.92.0 isn't run.
 
 What the runner and suite change by version:
@@ -38,6 +37,15 @@ What the runner and suite change by version:
 - **graphql-orm 0.143.0** made `schema_roots!` require a handwritten root's field names. The fixture's test-owned subscription root
   carries `#[graphql_orm_root_fields]` behind the `root-field-names` feature, which the runner turns on from 0.143.0. Earlier tags
   don't have the attribute.
+- **graphql-orm 0.187.0** removed the `resolver-case-pascal`, `argument-case-pascal` and `field-case-pascal` Cargo features in favour of
+  build-time `GRAPHQL_ORM_RESOLVER_CASE=PascalCase`, `GRAPHQL_ORM_ARGUMENT_CASE=PascalCase` and `GRAPHQL_ORM_FIELD_CASE=PascalCase`
+  environment variables. For `workspace-*` tags and tags at or above 0.187.0, the runner strips those features from the scratch manifest
+  before `cargo generate-lockfile` and passes the three environment variables to `cargo build`.
+- **graphql-orm 0.221.0** adds `changed_replay = true` alongside the opt-in contracts introduced from 0.171.0–0.205.0 (`subscription_selection_unsupported_code`,
+  `mutation_error_outcome`, `mutation_error_codes`, `changed_started = true`, `aggregate_source = true`, and `key_only_deletes`).
+  The runner enables the `modern-orm` Cargo feature from 0.221.0, adding a neutral `Notice` entity with those opt-ins and configuring
+  `with_subscription_selection_unsupported_code(true)`, `with_mutation_error_outcome(true)` and a 1-second `with_subscription_authority_recheck_interval`
+  on the fixture `Database`. Earlier tags compile without `modern-orm` and keep their existing schema and `INVALID_INPUT` assertions.
 - **Router 0.8.3** made `error` terminal (graphql-orm#339): a reload sends `error` alone. 0.8.1 sends `error`, then `complete`.
 - **Router 0.9.0** signals a subscriber's lost frames with `SUBSCRIPTION_CONTINUITY_LOST` (graphql-orm#359). See [Burst repair](#burst-repair).
 - **Router 0.9.1** keeps the subgraph's declaration order through composition (graphql-orm#356), so introspection lists `SlotKeyInput`
@@ -45,12 +53,14 @@ What the runner and suite change by version:
 - **Router 0.11.0** turned introspection off by default (`INTROSPECTION_DISABLED`). The suite and the doctor read the schema through
   it, so the runner's router configuration sets `"introspection": true` from 0.11.0; its requests already carry a bearer, which
   introspection then needs. Router 0.8.1 refuses that field as unknown.
+- **Router 0.17.0** added `"refusalOutcome": true` so pre-execution failures carry `extensions.outcome: "refused"`; the suite sets it from 0.17.0
+  and also launches a short-lived router instance on `PORT_BASE` with non-strict `"persistedDocuments"` (`strict: false`) to exercise compiled `documentId` manifests over HTTP and WebSocket.
 
 Set `GRAPHQL_ORM_LOG_INTERNAL_ERRORS=1`, as CI does, to see the cause of a service `INTERNAL_ERROR`. The service keeps its database in a file in the run's scratch directory, with one connection. It used `sqlite::memory:`, which lives in its one pool connection. sqlx 0.8.6 replaces that connection when its check on release fails (as after a cancelled request), after 10 idle minutes or after 30, and the new connection has an empty database. A CI run on 0.94.0 logged `no such table: widgets` right after the recovery groups, and an earlier local run's `UpdateVendor` failure was probably the same. Which of the three replaced the connection wasn't recorded.
 
-The service uses neutral Widget, Vendor, composite-key Slot and Ticket entities. Ticket's relation to Vendor has `propagate_change = "up"`, so from 0.93.0 deleting a Ticket sends its Vendor a `DELETED` event with change kind `PROPAGATED`.
+The service uses neutral Widget, Vendor, composite-key Slot and Ticket entities, plus a neutral Notice entity when built with `modern-orm` (`>= 0.221.0`). Ticket's relation to Vendor has `propagate_change = "up"`, so from 0.93.0 deleting a Ticket sends its Vendor a `DELETED` event with change kind `PROPAGATED`.
 Widget has a managed version with an explicit SQL default; Ticket has a relation,
-a computed Summary and a hand-written computed RecordVersion. The second subgraph
+a computed Summary and a hand-written computed RecordVersion; Notice opts into `changed_started = true`, `changed_replay = true`, `key_only_deletes`, `aggregate = true`, `aggregate_source = true`, `mutation_error_codes`, `node_id` and a managed version. The second subgraph
 is deliberately a small Node federation extension, owning Widget.RemoteName through
 the NodeId key and Vendor.RemoteName through the persisted Id key. The latter is
 admitted and resolved per event; the NodeId-key variant follows NodeId's admission (see below). The source of entity events and all database writes is the Rust ORM.
@@ -64,8 +74,17 @@ The HTTP bridge counts requests forwarded to the real router: two parent pages a
 Assertions cover empty Keys, keys/key/unkeyed streams, creation outside the held
 keys, scalar admission, NodeId and computed/relation refusals, federation fetch
 admission, delete preimage grants, managed versions, delayed server snapshots,
-router node lookup, filter/sort/count/offset/keyset lists, schema reload frames,
-a retired connection and the 32-operation limit. Continuity tests create lagged and
+router `node` and batched `nodes` lookup (`R42`), filter/sort/count/offset/keyset lists,
+`CURSOR_INVALID` keyset restart (`R41`, from graphql-orm 0.94.0), `4401` WebSocket
+authentication close pause and `reconnectLive()` (`#73`), schema reload frames,
+a retired connection and the 32-operation limit. From graphql-orm 0.221.0 (verified on `0.261.0` / router `0.23.0`),
+assertions also cover `SUBSCRIPTION_SELECTION_UNSUPPORTED` full-to-thin fallback (`#342`),
+`changed_started = true` immediate `unconfirmed`→`live` confirmation before any write (`#341`),
+`key_only_deletes` with preimage disabled (`#666`), `changed_replay = true` `Cursor`/`After` replay without refetch
+and `SUBSCRIPTION_REPLAY_RESET` recovery (`#668`), `aggregate_source = true` via `NoticeAggregateResultRow.SourceEntity` (`#372`),
+router `refusalOutcome` + ORM `mutation_error_outcome` + `mutation_error_codes` (`#371`, `#764`, `#385`),
+and persisted documents (`documentId`) using `formatPersistedManifest` over HTTP and WebSocket (`#669`, `#676`).
+Continuity tests create lagged and
 closed test-owned broadcast channels and use graphql-orm's actual
 `continuity_events` adapter through the router. They do not claim to overflow the
 global generated ORM event bus over a slow socket.

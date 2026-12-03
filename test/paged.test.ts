@@ -1,7 +1,10 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createClient, pageVariables, readFragment, type PagedState } from "../src/client.js"
 import { compile } from "../src/compiler/index.js"
 import { compiled, documents, frags, mockNetwork, mockSubscriptions, ops, schema, ticket, ticketPage, ticketServer } from "./fixtures.js"
+
+beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}) })
+afterEach(() => { vi.restoreAllMocks() })
 
 type TicketsData = { Tickets: { Edges: { Node: object }[]; PageInfo: { TotalCount: number | null } } }
 

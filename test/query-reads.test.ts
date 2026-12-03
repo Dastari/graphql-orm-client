@@ -25,7 +25,7 @@ const count = (value: number | null, label = "online", errors?: GraphQLResponse[
   data: { Online: { __typename: "Online", Label: label, PageInfo: { __typename: "PageInfo", TotalCount: value } } },
   ...(errors ? { errors } : {}),
 })
-const foo = (id: string, name = `foo-${id}`) => ({ __typename: "Foo", Id: id, Name: name })
+const foo = (id: string, name = `foo-${id}`) => ({ __typename: "Foo", Id: id, Name: name, Note: null })
 const offline = () => markNoResponse(new TypeError("Failed to fetch"))
 
 afterEach(() => {
@@ -105,7 +105,7 @@ describe("a response that leaves out a selected field", () => {
   })
 
   it("says nothing for a field under a legacy @skip or @include", async () => {
-    const legacy = compile(schema, ["query Maybe($Show: Boolean!) { Foos { Id Name @include(if: $Show) Note @skip(if: $Show) } }"], { conditionalDirectives: "legacy" })
+    const legacy = compile(schema, ["query Maybe($Show: Boolean!) { Foos { Id Name @include(if: $Show) Note @skip(if: $Show) } }"], { conditionalDirectives: "legacy", onWarning: () => {} })
     const { client, warn } = setup([{ data: { Foos: [{ __typename: "Foo", Id: "1" }] } }])
     await client.query(legacy.operations.Maybe!, { Show: false })
     expect(warn).not.toHaveBeenCalled()

@@ -13,13 +13,17 @@ import { writeFile } from 'node:fs/promises'
 import { WebSocket } from 'ws'
 import { createClient as createWs } from 'graphql-ws'
 import { buildSchema, execute, parse, print, buildClientSchema, getIntrospectionQuery } from 'graphql'
-import { compile } from '../dist/compiler/index.js'
-import { classifyError, createClient, createHttpNetwork, graphqlWsTransport, encodeNodeId, readFragment } from '../dist/index.js'
+import { compile, formatPersistedManifest } from '../dist/compiler/index.js'
+import { classifyError, classifyMutationResult, createClient, createHttpNetwork, graphqlWsTransport, encodeNodeId, readFragment } from '../dist/index.js'
 
 const scratch = process.env.CONFORMANCE_SCRATCH
-// The router version, from what run.mjs installed. Compared as [major, minor, patch].
-const routerVersion = (process.env.ROUTER_VERSION ?? '0.8.1').split('.').map(Number)
-const routerAtLeast = (...version) => { for (let i = 0; i < 3; i++) if (routerVersion[i] !== version[i]) return routerVersion[i] > version[i]; return true }
+const parseSemver = v => v.split(/[.+-]/).slice(0, 3).map(Number)
+const semverAtLeast = (actual, target) => { for (let i = 0; i < 3; i++) if (actual[i] !== target[i]) return actual[i] > target[i]; return true }
+// The router and ORM versions, from what run.mjs installed and resolved. Compared as [major, minor, patch].
+const routerVersion = parseSemver(process.env.ROUTER_VERSION ?? '0.8.1')
+const routerAtLeast = (...version) => semverAtLeast(routerVersion, version)
+const ormVersion = parseSemver(process.env.GRAPHQL_ORM_VERSION ?? (process.env.GRAPHQL_ORM_TAG ?? '0.90.1').replace(/^graphql-orm-v/, ''))
+const ormAtLeast = (...version) => semverAtLeast(ormVersion, version)
 const base = Number(process.env.PORT_BASE ?? 42000)
 assert(base >= 42000 && base + 4 <= 42099)
 const serviceUrl = `http://127.0.0.1:${base+1}`
@@ -42,8 +46,11 @@ function child(bin, args, env={}) {
 const { publicKey, privateKey } = generateKeyPairSync('rsa',{modulusLength:2048})
 const jwk = {...publicKey.export({format:'jwk'}),kid:'test',use:'sig',alg:'RS256'}
 const b64 = x => Buffer.from(JSON.stringify(x)).toString('base64url')
-const unsigned = `${b64({alg:'RS256',kid:'test'})}.${b64({sub:'conformance',iss:'https://conformance.local',aud:['graphql-router'],exp:Math.floor(Date.now()/1000)+3600})}`
-const token = `${unsigned}.${createSign('RSA-SHA256').update(unsigned).sign(privateKey).toString('base64url')}`
+const signToken = (expOffsetSeconds) => {
+  const unsigned = `${b64({alg:'RS256',kid:'test'})}.${b64({sub:'conformance',iss:'https://conformance.local',aud:['graphql-router'],exp:Math.floor(Date.now()/1000)+expOffsetSeconds})}`
+  return `${unsigned}.${createSign('RSA-SHA256').update(unsigned).sign(privateKey).toString('base64url')}`
+}
+const token = signToken(3600)
 const headers = {'content-type':'application/json',authorization:`Bearer ${token}`}
 const batchRouterReads = []
 let revision = 0, originalSdl, originalDescriptor
@@ -135,7 +142,8 @@ try {
  child(process.env.SERVICE_BIN,[],{SERVICE_PORT:String(base+1),SERVICE_DATABASE:`sqlite://${scratch}/service.db?mode=rwc`})
  await until('service ready',async()=>{try{originalSdl=await(await fetch(`${serviceUrl}/sdl`)).text();originalDescriptor=await(await fetch(`${serviceUrl}/.well-known/graphql-router`)).json();return true}catch{return false}})
  // From router 0.11.0 introspection is off by default; the suite and doctor read the schema through it. Older routers refuse the field.
- await writeFile(`${scratch}/router.json`,JSON.stringify({listener:`127.0.0.1:${base+2}`,graphqlPath:'/graphql',...(routerAtLeast(0,11,0)?{introspection:true}:{}),nodeLookup:{},authentication:{jwksUrl:`${frontUrl}/jwks`,issuer:'https://conformance.local',audiences:['graphql-router'],allowInsecureLoopbackJwks:true},subscriptions:{maxOperationsPerConnection:32},schemaPollIntervalMs:200,gracefulShutdownTimeoutSeconds:1,subgraphs:[{name:'widgets',graphqlUrl:`${serviceUrl}/graphql`,sdlUrl:`${frontUrl}/sdl`,protocolUrl:`${frontUrl}/.well-known/graphql-router`},{name:'remote',graphqlUrl:`${remoteUrl}/graphql`,sdlUrl:`${remoteUrl}/sdl`,protocolUrl:`${remoteUrl}/.well-known/graphql-router`}]}))
+ // From router 0.17.0 refusalOutcome enables extensions.outcome: "refused" on pre-execution failures.
+ await writeFile(`${scratch}/router.json`,JSON.stringify({listener:`127.0.0.1:${base+2}`,graphqlPath:'/graphql',...(routerAtLeast(0,11,0)?{introspection:true}:{}),...(routerAtLeast(0,17,0)?{refusalOutcome:true}:{}),nodeLookup:{},authentication:{jwksUrl:`${frontUrl}/jwks`,issuer:'https://conformance.local',audiences:['graphql-router'],allowInsecureLoopbackJwks:true},subscriptions:{maxOperationsPerConnection:32},schemaPollIntervalMs:200,gracefulShutdownTimeoutSeconds:1,subgraphs:[{name:'widgets',graphqlUrl:`${serviceUrl}/graphql`,sdlUrl:`${frontUrl}/sdl`,protocolUrl:`${frontUrl}/.well-known/graphql-router`},{name:'remote',graphqlUrl:`${remoteUrl}/graphql`,sdlUrl:`${remoteUrl}/sdl`,protocolUrl:`${remoteUrl}/.well-known/graphql-router`}]}))
  await startRouter()
  const schema=buildClientSchema((await post(getIntrospectionQuery())).data)
  await writeFile(`${scratch}/introspection.json`,JSON.stringify((await post(getIntrospectionQuery())).data))
@@ -224,12 +232,54 @@ try {
   client.dispose()
   pass('refetchFragment of a row deleted elsewhere finds nothing and removes the record')
  }
+ // R42: same-tick refetchFragment calls batch into one real nodes(NodeIds) router request.
+ {
+  const docs=compile(schema,[
+   'fragment BatchRefetchCard on Widget @refetchable { Name }',
+   'query BatchRefetchWidgets($Where: WidgetWhereInput) { Widgets(Where: $Where, OrderBy: [{ Id: ASC }]) { Edges { Node { ...BatchRefetchCard } } } }',
+  ])
+  assert(docs.fragments.BatchRefetchCard.refetchNodes,'expected router schema to support nodes(NodeIds)')
+  const ids=['r42-1','r42-2','r42-3']
+  for(const [id,name] of [['r42-1','One'],['r42-2','Two'],['r42-3','Three']]) {
+   await post('mutation($Input: CreateWidgetInput!) { CreateWidget(Input: $Input) { Success } }',{Input:{Id:id,Name:name}})
+  }
+  const http=createHttpNetwork({url:routerUrl,headers})
+  const requests=[]
+  const client=createClient({network:{execute:(request,options)=>{requests.push(request);return http.execute(request,options)}}})
+  try {
+   const loaded=await client.query(docs.operations.BatchRefetchWidgets,{Where:{Id:{InList:ids}}})
+   const refs=loaded.data.Widgets.Edges.map(edge=>edge.Node)
+   assert.equal(refs.length,3)
+   assert.equal(readFragment(docs.fragments.BatchRefetchCard,refs[0]).Name,'One')
+   requests.length=0
+   await post('mutation { UpdateWidget(Id: "r42-1", Input: {Name: "One updated"}) { Success } }')
+   await post('mutation { DeleteWidget(Id: "r42-3") { Success } }')
+   const [r1,r2,r3]=await Promise.all(refs.map(ref=>client.refetchFragment(docs.fragments.BatchRefetchCard,ref)))
+   assert.equal(requests.length,1,`expected 1 batched nodes request, got ${requests.length}: ${JSON.stringify(requests.map(r=>r.name))}`)
+   assert.equal(requests[0].name,'BatchRefetchCardRefetchNodes')
+   assert(requests[0].text.includes('nodes(NodeIds:'),requests[0].text)
+   assert.deepEqual(requests[0].variables.NodeIds,ids.map(id=>encodeNodeId('Widget',[id])))
+   assert.deepEqual(r1,{found:true,errors:[]})
+   assert.deepEqual(r2,{found:true,errors:[]})
+   assert.deepEqual(r3,{found:false,errors:[]})
+   assert.equal(client.store.get(encodeNodeId('Widget',['r42-1']))?.fields.get('Name'),'One updated')
+   assert.equal(client.store.get(encodeNodeId('Widget',['r42-2']))?.fields.get('Name'),'Two')
+   assert.equal(client.store.get(encodeNodeId('Widget',['r42-3'])),undefined)
+   assert.equal(readFragment(docs.fragments.BatchRefetchCard,refs[0]).Name,'One updated')
+   assert.equal(readFragment(docs.fragments.BatchRefetchCard,refs[1]).Name,'Two')
+  } finally {
+   client.dispose()
+   for(const id of ids) await post(`mutation { DeleteWidget(Id: "${id}") { Success } }`)
+  }
+  pass('R42: batched refetchFragment sends one nodes(NodeIds) request through the router, updates found rows and removes deleted rows')
+ }
  // From 0.92.0 a stream admits NodeId, and so a federated field keyed on it (#312).
- const minor=Number((process.env.GRAPHQL_ORM_TAG??'').match(/v0\.(\d+)/)?.[1]??0)
- const nodeIdAdmitted=minor>=92
+ // From 0.221.0 the fixture enables subscription_selection_unsupported_code(true) (#342).
+ const nodeIdAdmitted=ormAtLeast(0,92,0)
+ const unsupportedSelectionCode=ormAtLeast(0,221,0)?'SUBSCRIPTION_SELECTION_UNSUPPORTED':'INVALID_INPUT'
  for (const [label,q] of [...(nodeIdAdmitted?[]:[['federated',stream('', 'Id RemoteName')],['NodeId',stream('', 'Id NodeId')]]),['computed RecordVersion','subscription { TicketChanged { Ticket { Id RecordVersion } } }'],['computed','subscription { TicketChanged { Ticket { Id Summary } } }'],['relation','subscription { TicketChanged { Ticket { Id Vendor { Id } } } }']]) {
   const id=a.subscribe(q);await until(`${label} refusal`,()=>a.frames.some(x=>x.id===id))
-  const frame=a.frames.find(x=>x.id===id);assert.equal((frame.payload.errors??frame.payload)[0].extensions.code,'INVALID_INPUT',JSON.stringify(frame));console.log(`${label} refusal frame: ${frame.type}`)
+  const frame=a.frames.find(x=>x.id===id);assert.equal((frame.payload.errors??frame.payload)[0].extensions.code,unsupportedSelectionCode,JSON.stringify(frame));console.log(`${label} refusal frame: ${frame.type}`)
  }
  if(nodeIdAdmitted){
   const admitted=await raw(), nodeIdStream=admitted.subscribe(stream('', 'Id NodeId'))
@@ -240,7 +290,7 @@ try {
   assert.equal(carried.type,'next');assert.equal(carried.payload.data.WidgetChanged.Widget.NodeId,encodeNodeId('Widget',['w1']))
   admitted.ws.close()
  }
- pass(`${nodeIdAdmitted?'NodeId delivered in a stream; ':'NodeId refused INVALID_INPUT; '}hand-written RecordVersion, computed and relation selections refused INVALID_INPUT; managed RecordVersion delivered`)
+ pass(`${nodeIdAdmitted?'NodeId delivered in a stream; ':'NodeId refused INVALID_INPUT; '}hand-written RecordVersion, computed and relation selections refused ${unsupportedSelectionCode}; managed RecordVersion delivered`)
  for(const [field,code] of [['ContinuityLost','SUBSCRIPTION_CONTINUITY_LOST'],['SourceClosed','SUBSCRIPTION_SOURCE_CLOSED']]) {
   const id=a.subscribe(`subscription { ${field} }`)
   await until(code,()=>a.frames.some(f=>f.id===id&&f.type==='complete'))
@@ -454,6 +504,61 @@ try {
   for (const id of ['ks-a','ks-b','ks-c','ks-d']) await post(`mutation { DeleteWidget(Id: "${id}") { Success } }`)
   pass('a keyset list loaded in three pages refreshes in one request, and a row created inside it appears')
  }
+ // R41: a real CURSOR_INVALID from the router restarts a keyset @connection list once and emits cursor-restarted.
+ if(ormAtLeast(0,94,0)) {
+  const created=['cur-a','cur-b','cur-c']
+  for(const id of created) await post(`mutation { CreateWidget(Input: {Id: "${id}", Name: "${id}"}) { Success } }`)
+  const cursorDocs=compile(schema,[
+   `fragment CursorRow on Widget { Name }`,
+   `query CursorRestart($Page: KeysetPageInput!) { WidgetsKeyset(Page: $Page) @connection(key: "cursor-restart") { Edges { Node { Id ...CursorRow } } PageInfo { EndCursor HasNextPage } } }`,
+  ])
+  const http=createHttpNetwork({url:routerUrl,headers})
+  const sentPages=[], routerErrors=[], diagnostics=[]
+  let tampered=false
+  const network={
+   async execute(request,options) {
+    sentPages.push(structuredClone(request.variables.Page))
+    const response=await http.execute(request,options)
+    if(response.errors?.length) routerErrors.push(...response.errors)
+    if(!tampered&&response.data?.WidgetsKeyset?.PageInfo?.EndCursor) {
+     tampered=true
+     response.data.WidgetsKeyset.PageInfo.EndCursor='bm90LWEtY3Vyc29y'
+    }
+    return response
+   },
+  }
+  const client=createClient({network,live:{artifacts:{},subscribe:()=>()=>{},onDiagnostic:d=>diagnostics.push(d)}})
+  const list=client.watchQuery(cursorDocs.operations.CursorRestart,{Page:{limit:1}})
+  try {
+   list.open()
+   await until('cursor restart initial page',()=>list.getState().status==='ready')
+   const ids=()=>list.getState().data.WidgetsKeyset.Edges.map(edge=>edge.Node.Id)
+   assert.deepEqual(ids(),['cur-a'])
+   assert.equal(list.getState().hasMore,true)
+   assert.equal(list.getState().connections['cursor-restart'].restarts,0)
+   await list.loadMore()
+   assert(routerErrors.some(e=>e.extensions?.code==='CURSOR_INVALID'),`expected real CURSOR_INVALID from router, got ${JSON.stringify(routerErrors)}`)
+   assert.deepEqual(sentPages,[{limit:1},{limit:1,after:'bm90LWEtY3Vyc29y'},{limit:2}])
+   assert.equal(list.getState().status,'ready')
+   assert.equal(list.getState().error,null)
+   assert.equal(list.getState().loadingMore,false)
+   assert.equal(list.getState().connections['cursor-restart'].restarts,1)
+   assert.deepEqual(ids(),['cur-a','cur-b'])
+   assert.equal(diagnostics.length,1,JSON.stringify(diagnostics))
+   assert.equal(diagnostics[0].reason,'cursor-restarted')
+   assert.equal(diagnostics[0].fragment,'CursorRestart')
+   assert.equal(diagnostics[0].typename,'Widget')
+   assert.equal(diagnostics[0].code,'CURSOR_INVALID')
+   await list.loadMore()
+   assert.equal(list.getState().error,null)
+   assert.equal(list.getState().connections['cursor-restart'].restarts,1)
+   assert.deepEqual(ids(),['cur-a','cur-b','cur-c'])
+  } finally {
+   list.close();client.dispose()
+   for(const id of created) await post(`mutation { DeleteWidget(Id: "${id}") { Success } }`)
+  }
+  pass('R41: a real CURSOR_INVALID from the router restarts a keyset @connection list once, emits cursor-restarted, and continues paging')
+ }
  // Real errors through the router classify by their code, not their text.
  {
   const ops=compile(schema,[
@@ -474,6 +579,60 @@ try {
   client.dispose()
   await post('mutation { DeleteWidget(Id: "err-a") { Success } }')
   pass('real errors through the router classify by code: a stale ExpectedVersion, a tampered cursor, a zero limit')
+ }
+ // #73: a 4401 WebSocket auth close pauses live delivery with no timer reconnects until reconnectLive() is called with fresh credentials.
+ {
+  await post('mutation { CreateWidget(Input: {Id: "auth-w1", Name: "Auth initial"}) { Success } }')
+  const authDocs=compile(schema,[`fragment AuthRow on Widget @live { Name }`,`query AuthOne { Widget(Id: "auth-w1") { ...AuthRow } }`])
+  let wsToken=signToken(-3600)
+  let connects=0, subscribes=0
+  const ws=createWs({
+   url:routerUrl.replace('http:','ws:'),
+   webSocketImpl:WebSocket,
+   connectionParams:()=>({authorization:`Bearer ${wsToken}`}),
+   retryAttempts:Infinity,
+   retryWait:()=>sleep(100),
+  })
+  ws.on('connecting',()=>{connects++})
+  const transport=graphqlWsTransport(ws)
+  const client=createClient({
+   network:createHttpNetwork({url:routerUrl,headers}),
+   live:{
+    artifacts:authDocs.live,
+    ...transport,
+    subscribe:(request,sink)=>{subscribes++;return transport.subscribe(request,sink)},
+    debounceMs:0,
+    settleMs:false,
+    onDiagnostic:null,
+    restart:{minMs:100,maxMs:300},
+   },
+  })
+  const q=client.watchQuery(authDocs.operations.AuthOne,{})
+  try {
+   q.open()
+   await until('4401 auth pause',()=>client.liveHealth().types.Widget?.reason==='unauthenticated')
+   const paused=client.liveHealth().types.Widget
+   assert.equal(paused.reason,'unauthenticated')
+   assert.equal(paused.code,'4401')
+   assert.equal(paused.retryAt,null)
+   assert.equal(client.live.status().Widget?.unauthenticated?.code,'4401')
+   const connectsBeforeQuiet=connects, subscribesBeforeQuiet=subscribes
+   await sleep(1000)
+   assert.equal(connects,connectsBeforeQuiet,`expected no automatic socket reconnects while paused for 4401 (${connects-connectsBeforeQuiet} occurred)`)
+   assert.equal(subscribes,subscribesBeforeQuiet,`expected no automatic stream restarts while paused for 4401 (${subscribes-subscribesBeforeQuiet} occurred)`)
+   assert.equal(client.liveHealth().types.Widget.reason,'unauthenticated')
+   wsToken=token
+   client.reconnectLive()
+   await until('live stream resumed after reconnectLive',()=>client.live.status().Widget?.subscriptions>=1&&client.liveHealth().types.Widget?.reason===null&&client.liveHealth().socket==='connected')
+   await sleep(300)
+   await post('mutation { UpdateWidget(Id: "auth-w1", Input: {Name: "Auth resumed"}) { Success } }')
+   await until('ORM update delivered after reconnectLive',()=>client.store.get(encodeNodeId('Widget',['auth-w1']))?.fields.get('Name')==='Auth resumed')
+   assert.equal(client.liveHealth().types.Widget.state,'live')
+  } finally {
+   q.close();client.dispose();await ws.dispose()
+   await post('mutation { DeleteWidget(Id: "auth-w1") { Success } }')
+  }
+  pass('#73: 4401 WebSocket auth close pauses live delivery without timer reconnects, and reconnectLive() resumes and delivers updates')
  }
  // Fragment arguments are client-only: the router gets a copy of the fragment with the values written in.
  {
@@ -577,7 +736,7 @@ try {
   await sleep(1000)
   const propagatedDeletes=()=>frames.filter(f=>f?.Action==='DELETED'&&f.ChangeKind==='PROPAGATED'&&f.Vendor?.Id==='parent').length
   await post('mutation { DeleteTicket(Id: "c1") { Success } }')
-  if(minor>=93){
+  if(ormAtLeast(0,93,0)){
    const before=reads
    await until('propagated delete',()=>propagatedDeletes()===1)
    assert(client.store.get(parentId),'a propagated delete keeps the parent')
@@ -606,6 +765,345 @@ try {
  const second=(await post('query($p: KeysetPageInput!) { WidgetsKeyset(Page: $p) { Edges { Node { Id } } PageInfo { HasNextPage } } }',{p:{after:first.PageInfo.EndCursor,limit:1}})).data.WidgetsKeyset
  assert.equal(second.Edges[0].Node.Id,'w2');assert.equal(second.PageInfo.HasNextPage,false)
  pass('filter, descending sort, TotalCount, offset and keyset pages')
+ // Modern graphql-orm (>= 0.221.0) opt-in contracts exercised through the real router.
+ if(ormAtLeast(0,221,0)) {
+  // #342: real SUBSCRIPTION_SELECTION_UNSUPPORTED triggers full->thin fallback with selection-refused health.
+  {
+   await post('mutation { CreateTicket(Input: {Id: "t-sel-342", VendorId: "v1", Title: "Before fallback"}) { Success } }')
+   const selDocs=compile(schema,[
+    `fragment SelTicketRow on Ticket @live { Title Summary }`,
+    `query SelTicketOne { Ticket(Id: "t-sel-342") { ...SelTicketRow } }`,
+   ])
+   const ws=createWs({url:routerUrl.replace('http:','ws:'),webSocketImpl:WebSocket,connectionParams:{authorization:`Bearer ${token}`},retryAttempts:Infinity})
+   const transport=graphqlWsTransport(ws)
+   const seenCodes=[]
+   const client=createClient({
+    network:createHttpNetwork({url:routerUrl,headers}),
+    live:{
+     artifacts:selDocs.live,
+     ...transport,
+     subscribe:(request,sink)=>transport.subscribe(request,{
+      next:r=>{ for(const e of r.errors??[]) if(e.extensions?.code) seenCodes.push(e.extensions.code); sink.next(r) },
+      error:err=>{ const list=Array.isArray(err)?err:[]; for(const e of list) if(e?.extensions?.code) seenCodes.push(e.extensions.code); sink.error(err) },
+      complete:()=>sink.complete(),
+     }),
+     debounceMs:0,
+     settleMs:false,
+     onDiagnostic:null,
+    },
+   })
+   const watch=client.watchQuery(selDocs.operations.SelTicketOne,{})
+   try {
+    watch.open()
+    await until('#342 full->thin fallback',()=>client.live.status().Ticket?.selectionRefused===true&&client.liveTypeHealth('Ticket').reason==='selection-refused'&&client.live.status().Ticket?.subscriptions>=1)
+    assert(seenCodes.includes('SUBSCRIPTION_SELECTION_UNSUPPORTED'),`expected SUBSCRIPTION_SELECTION_UNSUPPORTED, got ${JSON.stringify(seenCodes)}`)
+    assert.equal(client.live.status().Ticket.backedOff,false)
+    await sleep(300)
+    await post('mutation { UpdateTicket(Id: "t-sel-342", Input: {Title: "After fallback"}) { Success } }')
+    await until('#342 thin stream update',()=>readFragment(selDocs.fragments.SelTicketRow,watch.getState().data?.Ticket)?.Summary==='Ticket: After fallback')
+   } finally {
+    watch.close();client.dispose();await ws.dispose()
+    await post('mutation { DeleteTicket(Id: "t-sel-342") { Success } }')
+   }
+   pass('#342 SUBSCRIPTION_SELECTION_UNSUPPORTED: full stream refused, client falls back full->thin with selection-refused health and delivers updates')
+  }
+  // #341: changed_started = true transitions liveHealth from unconfirmed to live immediately before any write.
+  {
+   await post('mutation { CreateNotice(Input: {Id: "n-start-341", Message: "Started initial"}) { Success } }')
+   const startDocs=compile(schema,[
+    `fragment NoticeStartRow on Notice @live { Message }`,
+    `query NoticeStartOne { Notice(Id: "n-start-341") { ...NoticeStartRow } }`,
+   ])
+   assert.equal(startDocs.live.Notice.startedField,'Started')
+   assert(startDocs.live.Notice.operation.text.includes('Started: true'),startDocs.live.Notice.operation.text)
+   assert(/\bStarted\b/.test(startDocs.live.Notice.operation.text),startDocs.live.Notice.operation.text)
+   const ws=createWs({url:routerUrl.replace('http:','ws:'),webSocketImpl:WebSocket,connectionParams:{authorization:`Bearer ${token}`},retryAttempts:Infinity})
+   const http=createHttpNetwork({url:routerUrl,headers})
+   let reads=0
+   const client=createClient({
+    network:{execute:(r,o)=>{reads++;return http.execute(r,o)}},
+    live:{artifacts:startDocs.live,...graphqlWsTransport(ws),debounceMs:0,settleMs:false,onDiagnostic:null},
+   })
+   const watch=client.watchQuery(startDocs.operations.NoticeStartOne,{})
+   try {
+    watch.open()
+    await until('#341 live on started frame',()=>watch.getState().status==='ready'&&client.liveHealth().types.Notice?.state==='live')
+    await sleep(250)
+    assert.equal(reads,1,`expected 1 HTTP read after Started: true frame, got ${reads}`)
+    assert.equal(readFragment(startDocs.fragments.NoticeStartRow,watch.getState().data?.Notice)?.Message,'Started initial')
+   } finally {
+    watch.close();client.dispose();await ws.dispose()
+    await post('mutation { DeleteNotice(Id: "n-start-341") { Success } }')
+   }
+   pass('#341 changed_started: Started: true frame transitions liveHealth from unconfirmed to live before any write')
+  }
+  // #666: key_only_deletes delivers DELETED with Notice: null and Id when preimage is disabled, and removes the record from the store.
+  {
+   await fetch(`${serviceUrl}/no-preimage`,{method:'POST'})
+   await post('mutation { CreateNotice(Input: {Id: "n-del-666", Message: "Key-only delete target"}) { Success } }')
+   const delDocs=compile(schema,[
+    `fragment NoticeDelRow on Notice @live { Message }`,
+    `query NoticeDelOne { Notice(Id: "n-del-666") { ...NoticeDelRow } }`,
+   ])
+   assert.equal(delDocs.live.Notice.idField,'Id')
+   const ws=createWs({url:routerUrl.replace('http:','ws:'),webSocketImpl:WebSocket,connectionParams:{authorization:`Bearer ${token}`},retryAttempts:Infinity})
+   const transport=graphqlWsTransport(ws)
+   const frames=[]
+   const client=createClient({
+    network:createHttpNetwork({url:routerUrl,headers}),
+    live:{
+     artifacts:delDocs.live,
+     ...transport,
+     subscribe:(request,sink)=>transport.subscribe(request,{...sink,next:r=>{if(r.data?.NoticeChanged)frames.push(r.data.NoticeChanged);sink.next(r)}}),
+     debounceMs:0,
+     settleMs:false,
+     onDiagnostic:null,
+    },
+   })
+   const watch=client.watchQuery(delDocs.operations.NoticeDelOne,{})
+   const noticeNodeId=encodeNodeId('Notice',['n-del-666'])
+   try {
+    watch.open()
+    await until('#666 live ready',()=>client.liveHealth().types.Notice?.state==='live'&&client.store.get(noticeNodeId)!==undefined)
+    await post('mutation { DeleteNotice(Id: "n-del-666") { Success } }')
+    await until('#666 key-only delete removes record',()=>client.store.get(noticeNodeId)===undefined&&watch.getState().data?.Notice===null)
+    assert(frames.some(f=>f?.Action==='DELETED'&&f?.Id==='n-del-666'&&f?.Notice===null),`expected key-only DELETED frame, got ${JSON.stringify(frames)}`)
+   } finally {
+    watch.close();client.dispose();await ws.dispose()
+   }
+   pass('#666 key_only_deletes: without preimage grant, real DELETED frame carries Id with Notice: null and deletes record from store')
+  }
+  // #668: changed_replay = true resumes with Cursor/After without refetch, and invalid After recovers via SUBSCRIPTION_REPLAY_RESET.
+  {
+   await post('mutation { CreateNotice(Input: {Id: "n-rep-668", Message: "replay-v1"}) { Success } }')
+   const repDocs=compile(schema,[
+    `fragment NoticeRepRow on Notice @live { Message }`,
+    `query NoticeRepOne { Notice(Id: "n-rep-668") { ...NoticeRepRow } }`,
+   ])
+   assert.equal(repDocs.live.Notice.startedField,'Started')
+   assert.equal(repDocs.live.Notice.afterArg,'After')
+   assert.equal(repDocs.live.Notice.cursorField,'Cursor')
+   const ws=createWs({url:routerUrl.replace('http:','ws:'),webSocketImpl:WebSocket,connectionParams:{authorization:`Bearer ${token}`},retryAttempts:Infinity})
+   const transport=graphqlWsTransport(ws)
+   const http=createHttpNetwork({url:routerUrl,headers})
+   let reads=0, corruptNextAfter=false, sawReplayReset=false
+   const sentVars=[], frames=[]
+   const client=createClient({
+    network:{execute:(r,o)=>{reads++;return http.execute(r,o)}},
+    live:{
+     artifacts:repDocs.live,
+     ...transport,
+     subscribe:(request,sink)=>{
+      let req=request
+      if(corruptNextAfter&&request.variables?.After) {
+       corruptNextAfter=false
+       req={...request,variables:{...request.variables,After:'invalid-replay-cursor'}}
+      }
+      sentVars.push(structuredClone(req.variables))
+      return transport.subscribe(req,{
+       next:r=>{
+        if(r.data?.NoticeChanged) frames.push(r.data.NoticeChanged)
+        if((r.errors??[]).some(e=>e.extensions?.code==='SUBSCRIPTION_REPLAY_RESET')) sawReplayReset=true
+        sink.next(r)
+       },
+       error:err=>{
+        if(Array.isArray(err)&&err.some(e=>e?.extensions?.code==='SUBSCRIPTION_REPLAY_RESET')) sawReplayReset=true
+        sink.error(err)
+       },
+       complete:()=>sink.complete(),
+      })
+     },
+     debounceMs:0,
+     settleMs:false,
+     resyncJitterMs:0,
+     restart:{minMs:400,maxMs:500},
+     onDiagnostic:null,
+    },
+   })
+   const watch=client.watchQuery(repDocs.operations.NoticeRepOne,{})
+   const noticeNodeId=encodeNodeId('Notice',['n-rep-668'])
+   const updateNoticeDirect=msg=>post('mutation($Input: UpdateNoticeInput!) { UpdateNotice(Id: "n-rep-668", Input: $Input) { Success } }',{Input:{Message:msg}},`${serviceUrl}/graphql`)
+   try {
+    watch.open()
+    await until('#668 initial live',()=>client.liveHealth().types.Notice?.state==='live'&&client.store.get(noticeNodeId)?.fields.get('Message')==='replay-v1')
+    assert.equal(reads,1)
+    assert.equal(sentVars[0].After,undefined)
+    await post('mutation { UpdateNotice(Id: "n-rep-668", Input: {Message: "replay-v2"}) { Success } }')
+    await until('#668 cursor received',()=>client.store.get(noticeNodeId)?.fields.get('Message')==='replay-v2'&&frames.some(f=>f?.Notice?.Message==='replay-v2'&&typeof f?.Cursor==='string'&&f.Cursor.length>0))
+    const cursor1=frames.findLast(f=>typeof f?.Cursor==='string'&&f.Cursor.length>0).Cursor
+    const framesBeforeReload=frames.length
+    revision++
+    await until('#668 reload ended stream',()=>client.live.status().Notice?.lastEnd?.reason==='reload')
+    assert.equal((await updateNoticeDirect('replay-v3')).data.UpdateNotice.Success,true)
+    assert.equal((await updateNoticeDirect('replay-v4')).data.UpdateNotice.Success,true)
+    await until('#668 replayed events and Started: true',()=>{
+     const tail=frames.slice(framesBeforeReload)
+     const startedIdx=tail.findIndex(f=>f?.Started===true)
+     const replayed=startedIdx>=0?tail.slice(0,startedIdx).filter(f=>f?.Action==='UPDATED'&&typeof f?.Cursor==='string'&&f.Cursor.length>0):[]
+     return client.store.get(noticeNodeId)?.fields.get('Message')==='replay-v4'
+      &&replayed.length>=2
+      &&new Set(replayed.map(f=>f.Cursor)).size>=2
+    },15000)
+    assert(sentVars.some(v=>v.After===cursor1),`expected resume with After=${cursor1}, sent ${JSON.stringify(sentVars)}`)
+    assert.equal(reads,1,`expected replay resume to skip HTTP refetch, got ${reads} reads`)
+    // Invalid After triggers real SUBSCRIPTION_REPLAY_RESET -> clears cursor, resubscribes without After, and refetches.
+    corruptNextAfter=true
+    const reloadBeforeReset=client.live.status().Notice.lastEnd.at
+    revision++
+    await until('#668 second reload ended stream',()=>client.live.status().Notice?.lastEnd?.reason==='reload'&&client.live.status().Notice.lastEnd.at>reloadBeforeReset)
+    assert.equal((await updateNoticeDirect('replay-v5-reset')).data.UpdateNotice.Success,true)
+    await until('#668 SUBSCRIPTION_REPLAY_RESET recovery',()=>sawReplayReset&&reads>=2&&client.store.get(noticeNodeId)?.fields.get('Message')==='replay-v5-reset'&&client.liveHealth().types.Notice?.state==='live',15000)
+    assert.equal(client.live.status().Notice.backedOff,false)
+    assert.equal(client.live.refusedStreams,0)
+    assert.equal(sentVars.at(-1).After,undefined,`expected recovery subscription without After, sent ${JSON.stringify(sentVars.at(-1))}`)
+   } finally {
+    watch.close();client.dispose();await ws.dispose()
+    await post('mutation { DeleteNotice(Id: "n-rep-668") { Success } }')
+   }
+   pass('#668 changed_replay: Cursor/After replays missed events + Started: true without refetch, and invalid After triggers SUBSCRIPTION_REPLAY_RESET recovery')
+  }
+  // #372: aggregate_source = true resolves <Entity>AggregateResultRow.SourceEntity and refreshes live on external creation.
+  {
+   const aggRowType=schema.getType('NoticeAggregateResultRow')
+   assert(aggRowType&&'getFields' in aggRowType,'expected NoticeAggregateResultRow in schema')
+   assert.equal(String(aggRowType.getFields().SourceEntity?.type).replace(/[![\]]/g,''),'Notice')
+   const aggDocs=compile(schema,[
+    `fragment NoticeAggLive on Notice @live { Message }`,
+    `query NoticeSummary { NoticesAggregate(GroupBy: [], Metrics: [{Operator: COUNT}], GroupLimit: 1) { Metrics { Kind Value } } }`,
+   ])
+   assert.deepEqual(aggDocs.operations.NoticeSummary.lists,['Notice'])
+   const ws=createWs({url:routerUrl.replace('http:','ws:'),webSocketImpl:WebSocket,connectionParams:{authorization:`Bearer ${token}`},retryAttempts:Infinity})
+   const client=createClient({
+    network:createHttpNetwork({url:routerUrl,headers}),
+    live:{artifacts:aggDocs.live,...graphqlWsTransport(ws),minRereadMs:0,debounceMs:0,settleMs:false,onDiagnostic:null},
+   })
+   const watch=client.watchQuery(aggDocs.operations.NoticeSummary,{})
+   try {
+    watch.open()
+    await until('#372 initial aggregate and live',()=>watch.getState().data?.NoticesAggregate?.[0]?.Metrics?.[0]?.Value!=null&&client.liveHealth().types.Notice?.state==='live')
+    const beforeCount=Number(watch.getState().data.NoticesAggregate[0].Metrics[0].Value)
+    await post('mutation { CreateNotice(Input: {Id: "n-agg-372", Message: "Aggregated"}) { Success } }')
+    await until('#372 aggregate live refresh',()=>watch.getState().data?.NoticesAggregate?.[0]?.Metrics?.[0]?.Value===String(beforeCount+1))
+   } finally {
+    watch.close();client.dispose();await ws.dispose()
+    await post('mutation { DeleteNotice(Id: "n-agg-372") { Success } }')
+   }
+   pass('#372 aggregate_source: NoticeAggregateResultRow.SourceEntity resolves aggregate target and refreshes live on external creation')
+  }
+  // #371 / #764 / #385: router refusalOutcome, ORM mutation_error_outcome, and mutation_error_codes.
+  if(routerAtLeast(0,17,0)) {
+   await post('mutation { CreateNotice(Input: {Id: "n-out-371", Message: "Outcome initial"}) { Success } }')
+   const outDocs=compile(schema,[
+    `mutation UpdateNoticeOutcome($Id: String!, $Input: UpdateNoticeInput!, $Expected: Int) { UpdateNotice(Id: $Id, Input: $Input, ExpectedVersion: $Expected) { Success Error ErrorCode Notice { Id Message RecordVersion } } }`,
+   ])
+   const unauthClient=createClient({network:createHttpNetwork({url:routerUrl,headers:{authorization:`Bearer ${signToken(-3600)}`}})})
+   const authClient=createClient({network:createHttpNetwork({url:routerUrl,headers})})
+   try {
+    // Router pre-execution refusal (#764 refusalOutcome: true) -> extensions.outcome: "refused", zero reconciliation.
+    let routerReconciles=0
+    const routerRefused=await unauthClient.mutateOutcome(outDocs.operations.UpdateNoticeOutcome,{Id:'n-out-371',Input:{Message:'Denied'}},{reconcile:async()=>{routerReconciles++}})
+    assert.deepEqual(routerRefused.outcome,{status:'refused',reconciliation:'not-needed'})
+    assert.equal(routerReconciles,0)
+    const routerClassified=classifyError(routerRefused.error)
+    assert.equal(routerClassified?.kind,'unauthenticated')
+    assert.equal(routerClassified?.code,'UNAUTHENTICATED')
+    assert.equal(routerClassified?.writeOutcome,'refused')
+    // ORM mutation_error_outcome(true) (#371) -> stale ExpectedVersion carries extensions.outcome: "refused", zero reconciliation.
+    let ormReconciles=0
+    const ormRefused=await authClient.mutateOutcome(outDocs.operations.UpdateNoticeOutcome,{Id:'n-out-371',Input:{Message:'Stale'},Expected:99},{reconcile:async()=>{ormReconciles++}})
+    assert.deepEqual(ormRefused.outcome,{status:'refused',reconciliation:'not-needed'})
+    assert.equal(ormReconciles,0)
+    const ormClassified=classifyError(ormRefused.error)
+    assert.equal(ormClassified?.kind,'conflict')
+    assert.equal(ormClassified?.code,'CONFLICT')
+    assert.equal(ormClassified?.writeOutcome,'refused')
+    // ORM mutation_error_codes (#385) -> Success: false carries ErrorCode: "NOT_FOUND", classified by classifyMutationResult.
+    const missing=await authClient.execute(outDocs.operations.UpdateNoticeOutcome,{Id:'missing-notice-385',Input:{Message:'Missing'}})
+    assert.deepEqual(missing.errors,[])
+    const payload=missing.snapshot.data.UpdateNotice
+    assert.equal(payload.Success,false)
+    assert.equal(payload.ErrorCode,'NOT_FOUND')
+    const mutationClassified=classifyMutationResult(payload)
+    assert.equal(mutationClassified?.kind,'not-found')
+    assert.equal(mutationClassified?.code,'NOT_FOUND')
+   } finally {
+    unauthClient.dispose();authClient.dispose()
+    await post('mutation { DeleteNotice(Id: "n-out-371") { Success } }')
+   }
+   pass('#371/#764/#385 refusalOutcome, mutation_error_outcome and mutation_error_codes: refused outcomes skip reconciliation and Success: false carries NOT_FOUND')
+  }
+ }
+ // #669 / #676: Persisted documents (documentId) with formatPersistedManifest against a real non-strict router on port base.
+ if(routerAtLeast(0,17,0)) {
+  await post('mutation { CreateWidget(Input: {Id: "w-persisted-1", Name: "Persisted v1"}) { Success } }')
+  const persistedDocs=compile(schema,[
+   `fragment PersistedWidgetRow on Widget @live { Name }`,
+   `query PersistedWidgetOne { Widget(Id: "w-persisted-1") { ...PersistedWidgetRow } }`,
+   `mutation PersistedWidgetUpdate($Name: String!) { UpdateWidget(Id: "w-persisted-1", Input: {Name: $Name}) { Success Widget { Id Name RecordVersion } } }`,
+  ])
+  const manifestPath=`${scratch}/persisted-manifest.json`
+  await writeFile(manifestPath,formatPersistedManifest(persistedDocs))
+  const persistedRouterUrl=`http://127.0.0.1:${base}/graphql`
+  await writeFile(`${scratch}/router-persisted.json`,JSON.stringify({
+   listener:`127.0.0.1:${base}`,
+   graphqlPath:'/graphql',
+   introspection:true,
+   refusalOutcome:true,
+   persistedDocuments:{path:manifestPath,strict:false},
+   nodeLookup:{},
+   authentication:{jwksUrl:`${frontUrl}/jwks`,issuer:'https://conformance.local',audiences:['graphql-router'],allowInsecureLoopbackJwks:true},
+   subscriptions:{maxOperationsPerConnection:32},
+   schemaPollIntervalMs:200,
+   gracefulShutdownTimeoutSeconds:1,
+   subgraphs:[
+    {name:'widgets',graphqlUrl:`${serviceUrl}/graphql`,sdlUrl:`${frontUrl}/sdl`,protocolUrl:`${frontUrl}/.well-known/graphql-router`},
+    {name:'remote',graphqlUrl:`${remoteUrl}/graphql`,sdlUrl:`${remoteUrl}/sdl`,protocolUrl:`${remoteUrl}/.well-known/graphql-router`},
+   ],
+  }))
+  const persistedRouter=child(process.env.ROUTER_BIN,['--config',`${scratch}/router-persisted.json`])
+  const httpBodies=[]
+  const persistedClient=createClient({
+   network:createHttpNetwork({
+    url:persistedRouterUrl,
+    headers,
+    persisted:'documentId',
+    fetch:(url,init)=>{httpBodies.push(JSON.parse(init.body));return fetch(url,init)},
+   }),
+  })
+  let persistedRawWs
+  try {
+   await until('persisted router ready',async()=>{if(persistedRouter.exitCode!==null)throw Error(`Persisted router exited ${persistedRouter.exitCode}`);try{return !!(await post('{__typename}',{},persistedRouterUrl)).data}catch{return false}})
+   // Query via createHttpNetwork({ persisted: "documentId" }) sends only documentId, no query text.
+   const loaded=await persistedClient.query(persistedDocs.operations.PersistedWidgetOne,{})
+   assert.equal(readFragment(persistedDocs.fragments.PersistedWidgetRow,loaded.data.Widget).Name,'Persisted v1')
+   assert(httpBodies.some(b=>b.documentId===persistedDocs.operations.PersistedWidgetOne.hash&&!('query' in b)),`expected HTTP documentId without query, got ${JSON.stringify(httpBodies)}`)
+   // Raw graphql-transport-ws subscribe with documentId resolves the manifest live stream.
+   persistedRawWs=await raw(persistedRouterUrl)
+   const subId='persisted-live-1'
+   persistedRawWs.ws.send(JSON.stringify({id:subId,type:'subscribe',payload:{operationName:persistedDocs.live.Widget.operation.name,documentId:persistedDocs.live.Widget.operation.hash,variables:{Keys:['w-persisted-1']}}}))
+   await sleep(300)
+   // Mutation via createHttpNetwork({ persisted: "documentId" }) confirms and triggers the live event.
+   const updated=await persistedClient.mutateOutcome(persistedDocs.operations.PersistedWidgetUpdate,{Name:'Persisted v2'})
+   assert.equal(updated.outcome.status,'confirmed')
+   assert(httpBodies.some(b=>b.documentId===persistedDocs.operations.PersistedWidgetUpdate.hash&&!('query' in b)),`expected mutation documentId without query, got ${JSON.stringify(httpBodies)}`)
+   await until('#669 live update over persisted WS subscription',()=>persistedRawWs.frames.some(f=>f.id===subId&&f.type==='next'&&f.payload?.data?.WidgetChanged?.Widget?.Name==='Persisted v2'))
+   // Unknown documentId is refused with PERSISTED_DOCUMENT_NOT_FOUND and extensions.outcome: "refused".
+   let unknownReconciles=0
+   const unknown=await persistedClient.mutateOutcome({...persistedDocs.operations.PersistedWidgetUpdate,hash:'0'.repeat(64)},{Name:'Never'},{reconcile:async()=>{unknownReconciles++}})
+   assert.deepEqual(unknown.outcome,{status:'refused',reconciliation:'not-needed'})
+   assert.equal(unknownReconciles,0)
+   const unknownClassified=classifyError(unknown.error)
+   assert.equal(unknownClassified?.kind,'invalid-input')
+   assert.equal(unknownClassified?.code,'PERSISTED_DOCUMENT_NOT_FOUND')
+   assert.equal(unknownClassified?.writeOutcome,'refused')
+  } finally {
+   persistedRawWs?.ws.close()
+   persistedClient.dispose()
+   if(persistedRouter.exitCode===null) await new Promise(r=>{persistedRouter.once('exit',r);persistedRouter.kill('SIGKILL')})
+   await post('mutation { DeleteWidget(Id: "w-persisted-1") { Success } }')
+  }
+  pass('#669/#676 persisted documents (documentId): formatPersistedManifest works over HTTP and WebSocket in non-strict mode, and unknown documentId returns refused PERSISTED_DOCUMENT_NOT_FOUND')
+ }
  const deletion=await raw(), del=deletion.subscribe(stream())
  await sleep(200)
  await post('mutation { DeleteWidget(Id: "w2") { Success } }')

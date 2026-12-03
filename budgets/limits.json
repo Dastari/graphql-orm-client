@@ -89,33 +89,33 @@
     },
     "mainRawBytes": {
       "max": 87300,
-      "measured": 86265,
-      "margin": "Minified standalone entry closure, external peers; streams and readAll have their own entries. Measured size plus about 1,000. Raised 2026-11-17 for write-outcome evidence (#60, #61, #62: mostly the validation rule names the router sends as codes), to 69821, for stopping live delivery on an authentication close and resuming it (#73), to 71869, for query reads (#63, #66, #67, #72: deadlines, retry, missing-field reports, refetch by variables), to 76437, and for several @connection lists per query, restarting a list on a refused cursor and batched refetchFragment (#83, #55, #82), to 84561. On 2026-11-18, 0.1.0-alpha.14's Suspense read (#102, 411) and conditional selections (#100, 475, on the read path) took it to 85447; fragment arguments (#101, 367) to 85814; and the calls into per-type freshness, which has its own entry (#103, 451), to 86265. Growth past this needs a reason."
+      "measured": 82734,
+      "margin": "Minified standalone entry closure, external peers; streams and readAll have their own entries. Measured size plus about 1,000. Raised 2026-11-17 for write-outcome evidence (#60, #61, #62: mostly the validation rule names the router sends as codes), to 69821, for stopping live delivery on an authentication close and resuming it (#73), to 71869, for query reads (#63, #66, #67, #72: deadlines, retry, missing-field reports, refetch by variables), to 76437, and for several @connection lists per query, restarting a list on a refused cursor and batched refetchFragment (#83, #55, #82), to 84561. On 2026-11-18, 0.1.0-alpha.14's Suspense read (#102, 411) and conditional selections (#100, 475, on the read path) took it to 85447; fragment arguments (#101, 367) to 85814; and the calls into per-type freshness, which has its own entry (#103, 451), to 86265. On 2026-12-03, decomposing src/client.ts and src/live.ts plus aligning with graphql-orm 0.171-0.261 (#341 changed_started, #342 SUBSCRIPTION_SELECTION_UNSUPPORTED, #666 key_only_deletes, #668 changed_replay, #371/#385/#764 error codes & committed outcome, #669/#676 persisted transport, #671 interpretation header/ack, #670 unix-milliseconds) brought raw size to 82734. Growth past this needs a reason."
     },
     "mainGzipBytes": {
-      "max": 28100,
-      "measured": 27809,
-      "margin": "Gzip of the same closure, plus about 300. Raised with the raw limit on 2026-11-17, four times (22574, 23101, 24705, then 27168), and on 2026-11-18 to 27501, then 27809 (27650 with fragment arguments, then freshness) with the raw limit."
+      "max": 28700,
+      "measured": 28341,
+      "margin": "Gzip of the same closure, plus about 300. Raised with the raw limit on 2026-11-17, four times (22574, 23101, 24705, then 27168), on 2026-11-18 to 27501, then 27809 (27650 with fragment arguments, then freshness), and on 2026-12-03 to 28341 (limit 28700) for graphql-orm 0.171-0.261 alignment (#341, #342, #666, #668, #371/#385/#764, #669/#676, #670, #671)."
     },
     "reactRawBytes": {
       "max": 11000,
-      "measured": 9986,
+      "measured": 9990,
       "margin": "Standalone React closure including shared client code; peers external. The measurement of 6969 was stale by 2026-11-17 (9317 on main, from useFragmentList and the hooks added since); re-measured at 9986 with useSuspenseLoadedQuery (#102), and the limit raised from 10000 to that plus about 1,000."
     },
     "reactGzipBytes": {
       "max": 4300,
-      "measured": 3907,
+      "measured": 3912,
       "margin": "Level-9 gzip of the React closure. Re-measured at 3907 with useSuspenseLoadedQuery (#102), and raised from 4000 to that plus about 300."
     },
     "inspectorRawBytes": {
       "max": 9400,
-      "measured": 8369,
-      "margin": "Standalone development inspector closure (graphql-orm-client/inspector), with the store reader it shares with main. Measured size plus about 1,000. Added 2026-11-17 (#104); main is unchanged by it."
+      "measured": 9055,
+      "margin": "Standalone development inspector closure (graphql-orm-client/inspector), with the store reader it shares with main. Measured size plus about 1,000. Added 2026-11-17 (#104); main is unchanged by it. Re-measured 2026-12-03 at 9055 after hardening internal boundary detachment."
     },
     "inspectorGzipBytes": {
       "max": 3800,
-      "measured": 3494,
-      "margin": "Level-9 gzip of the inspector closure, plus about 300."
+      "measured": 3785,
+      "margin": "Level-9 gzip of the inspector closure, plus about 300. Re-measured 2026-12-03 at 3785."
     },
     "windows1HeapBytes": {
       "max": 25000000,

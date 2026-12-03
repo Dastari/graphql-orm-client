@@ -3,6 +3,7 @@ dist/
 test-results/
 coverage/
 .handoff/
+.claude/
 .cache/
 *.tgz
 .DS_Store

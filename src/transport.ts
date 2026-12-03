@@ -1,4 +1,4 @@
-import { markNoResponse, markNotSent } from "./outcome.js"
+import { isObj, markNoResponse, markNotSent } from "./outcome.js"
 import type { GraphQLResponse, Network, OperationRequest } from "./client.js"
 import type { LiveSocketState } from "./health.js"
 import type { LiveConnection, SubscriptionSink } from "./live.js"
@@ -12,6 +12,23 @@ export class HttpError extends Error {
     super(`The GraphQL endpoint answered ${status}`)
     this.name = "HttpError"
   }
+}
+
+/** How a transport sends compiled operations instead of full GraphQL text. */
+export type PersistedDocumentMode = "documentId" | "apq"
+
+/** Options for `graphqlWsSubscribe` and `graphqlWsTransport`. */
+export interface GraphQLWsTransportOptions {
+  /**
+   * Send compiled subscriptions by hash instead of document text: `"documentId"` sends `{ documentId: request.hash }`,
+   * `"apq"` sends `{ extensions: { persistedQuery: { version: 1, sha256Hash: request.hash } } }`. Omit to send `query`.
+   */
+  readonly persisted?: PersistedDocumentMode
+  /**
+   * Called on `graphqlWsTransport`'s `connected` event when `connection_ack`'s payload carries a non-empty string
+   * `graphqlOrmInterpretation`, reporting the server's interpretation fingerprint.
+   */
+  readonly onInterpretation?: (fingerprint: string) => void
 }
 
 export interface HttpNetworkOptions {
@@ -31,7 +48,27 @@ export interface HttpNetworkOptions {
   readonly headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>)
   /** Defaults to `same-origin`. */
   readonly credentials?: RequestCredentials
+  /**
+   * Send compiled operations by hash instead of document text: `"documentId"` sends `{ documentId: request.hash }`,
+   * `"apq"` sends `{ extensions: { persistedQuery: { version: 1, sha256Hash: request.hash } } }`. Omit to send `query`.
+   */
+  readonly persisted?: PersistedDocumentMode
+  /**
+   * Called whenever an HTTP response carries a non-empty `graphql-orm-interpretation` header, reporting the server's
+   * interpretation fingerprint.
+   */
+  readonly onInterpretation?: (fingerprint: string) => void
 }
+
+const operationPayload = (request: OperationRequest, persisted?: PersistedDocumentMode) => ({
+  operationName: request.name,
+  variables: request.variables,
+  ...(persisted === "documentId"
+    ? { documentId: request.hash }
+    : persisted === "apq"
+      ? { extensions: { persistedQuery: { version: 1, sha256Hash: request.hash } } }
+      : { query: request.text }),
+})
 
 /**
  * A `Network` that POSTs each operation as GraphQL over HTTP. A response with a GraphQL body is
@@ -39,29 +76,30 @@ export interface HttpNetworkOptions {
  * response without one throws `HttpError`.
  */
 export function createHttpNetwork(options: HttpNetworkOptions): Network {
-  const send = options.fetch ?? ((input, init) => globalThis.fetch(input, init))
+  const send = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
   return {
     async execute(request: OperationRequest, { signal }) {
-      let extra: HeadersInit | undefined
+      let headers: Headers
       try {
-        extra = typeof options.headers === "function" ? await options.headers() : options.headers
+        headers = new Headers(typeof options.headers === "function" ? await options.headers() : options.headers)
         if (signal?.aborted) throw signal.reason
       } catch (error) { throw markNotSent(error) }
-      const bounds = request.kind === "mutation" ? options.writes : options.reads
-      const deadlineMs = request.kind === "mutation" ? options.writes?.deadlineMs : options.reads?.deadlineMs === undefined ? DEFAULT_READ_DEADLINE_MS : options.reads.deadlineMs
+      const isWrite = request.kind === "mutation"
+      const bounds = isWrite ? options.writes : options.reads
+      const deadlineMs = !isWrite && bounds?.deadlineMs === undefined ? DEFAULT_READ_DEADLINE_MS : bounds?.deadlineMs
       // A timer of our own rather than `AbortSignal.timeout`, so it is cleared once the body is read.
       let deadline: ReturnType<typeof setTimeout> | undefined
       let boundedSignal = signal
       const timeout = new AbortController()
+      const timeoutSignal = timeout.signal
       // A deadline that passes while the body is still arriving is no response too, not a bad body.
-      const unanswered = (error: unknown) => timeout.signal.aborted && !signal?.aborted ? markNoResponse(error) : error
-      if (deadlineMs !== undefined && deadlineMs !== null) {
+      const unanswered = (error: unknown) => timeoutSignal.aborted && !signal?.aborted ? markNoResponse(error) : error
+      if (deadlineMs != null) {
         deadline = setTimeout(() => timeout.abort(new DOMException(`No response within ${deadlineMs} ms`, "TimeoutError")), deadlineMs)
         ;(deadline as { unref?: () => void }).unref?.()
-        boundedSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal
+        boundedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
       }
       try {
-        const headers = new Headers(extra)
         headers.set("content-type", "application/json")
         headers.set("accept", "application/graphql-response+json, application/json;q=0.9")
         let response: Response
@@ -70,34 +108,32 @@ export function createHttpNetwork(options: HttpNetworkOptions): Network {
             method: "POST",
             headers,
             credentials: options.credentials ?? "same-origin",
-            body: JSON.stringify({ operationName: request.name, query: request.text, variables: request.variables }),
-            ...(boundedSignal ? { signal: boundedSignal } : {}),
+            body: JSON.stringify(operationPayload(request, options.persisted)),
+            signal: boundedSignal,
           })
         } catch (error) { throw signal?.aborted ? error : markNoResponse(error) }
-        let body: unknown
-        if (bounds?.maxResponseBytes !== undefined) {
-          const reader = response.body?.getReader()
-          const chunks: Uint8Array[] = []
-          let length = 0
-          try {
-            while (reader) {
-              const next = await reader.read()
-              if (next.done) break
-              length += next.value.byteLength
-              if (length > bounds.maxResponseBytes) throw new Error("GraphQL response exceeds configured byte limit")
-              chunks.push(next.value)
+        const interpretation = response.headers?.get("graphql-orm-interpretation")
+        if (interpretation) options.onInterpretation?.(interpretation)
+        let text = ""
+        const limit = bounds?.maxResponseBytes
+        const reader = response.body?.getReader()
+        try {
+          if (reader) {
+            const decoder = new TextDecoder()
+            for (let length = 0; ;) {
+              const { done, value } = await reader.read()
+              if (!done && limit !== undefined && (length += value.byteLength) > limit)
+                throw new Error("GraphQL response exceeds configured byte limit")
+              text += decoder.decode(value, { stream: !done })
+              if (done) break
             }
-          } catch (error) { await reader?.cancel().catch(() => {}); throw unanswered(error) }
-          const joined = new Uint8Array(length)
-          let offset = 0
-          for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.length }
-          try { body = JSON.parse(new TextDecoder().decode(joined)) } catch { body = null }
-        } else body = await response.json().catch((error: unknown) => {
-          if (timeout.signal.aborted || signal?.aborted) throw unanswered(error)
-          return null
-        })
-        if (!isResponse(body) || (!response.ok && !body.errors?.length)) throw new HttpError(response.status)
-        return body
+          } else if (limit === undefined) text = await response.text()
+        } catch (error) { await reader?.cancel().catch(() => {}); throw unanswered(error) }
+        let body: unknown = null
+        try { body = JSON.parse(text) } catch {}
+        if (!isObj(body) || !("data" in body || "errors" in body) || (!response.ok && !(body as GraphQLResponse).errors?.length))
+          throw new HttpError(response.status)
+        return body as GraphQLResponse
       } finally {
         clearTimeout(deadline)
       }
@@ -105,27 +141,22 @@ export function createHttpNetwork(options: HttpNetworkOptions): Network {
   }
 }
 
-function isResponse(value: unknown): value is GraphQLResponse {
-  return typeof value === "object" && value !== null && ("data" in value || "errors" in value)
-}
-
 /** The part of a graphql-ws `Client` the live layer uses. */
 export interface GraphQLWsClientLike {
   subscribe(
-    payload: { operationName?: string | null; query: string; variables?: Record<string, unknown> | null },
+    payload: {
+      operationName?: string | null
+      query?: string
+      documentId?: string
+      variables?: Record<string, unknown> | null
+      extensions?: Record<string, unknown> | null
+    },
     sink: { next(value: any): void; error(error: unknown): void; complete(): void }
   ): () => void
   /** Closes the socket and forgets it, so the next subscribe opens a fresh connection. */
   terminate?(): void
   /** Socket events; `graphqlWsTransport` needs `connecting`, `connected` and `closed`. */
   on?(event: "connecting" | "connected" | "closed", listener: (...args: any[]) => void): () => void
-}
-
-/** Codes the router uses on a connection whose graph it has retired. */
-const RETIRED_CONNECTION_CODES = new Set(["SUBSCRIPTION_SCHEMA_RELOAD", "SERVICE_UNAVAILABLE"])
-
-function endsConnection(errors: unknown): boolean {
-  return Array.isArray(errors) && errors.some((error) => RETIRED_CONNECTION_CODES.has(String((error as { extensions?: { code?: unknown } } | null)?.extensions?.code)))
 }
 
 /**
@@ -140,36 +171,38 @@ function endsConnection(errors: unknown): boolean {
  * terminating while one is still releasing starts graphql-ws's reconnect loop for an operation that's over.
  */
 export function graphqlWsSubscribe(
-  ws: GraphQLWsClientLike
+  ws: GraphQLWsClientLike,
+  options?: GraphQLWsTransportOptions
 ): (request: OperationRequest, sink: SubscriptionSink) => () => void {
   let open = 0
   let retired = false
   let waiting = false
-  const closeIfRetired = () => {
-    if (!retired || open > 0 || waiting) return
-    waiting = true
-    setTimeout(() => {
-      waiting = false
-      if (!retired || open > 0) return
-      retired = false
-      ws.terminate?.()
-    }, 0)
-  }
   return (request, sink) => {
     open += 1
     let ended = false
     const release = () => {
       if (ended) return
       ended = true
-      open -= 1
-      closeIfRetired()
+      if (!--open && retired && !waiting) {
+        waiting = true
+        setTimeout(() => {
+          waiting = false
+          if (retired && !open) {
+            retired = false
+            ws.terminate?.()
+          }
+        }, 0)
+      }
     }
+    // graphql-ws validates that `query` is a string; graphql-orm-router treats `""` as absent and resolves `documentId`/APQ.
+    const payload = operationPayload(request, options?.persisted)
     const dispose = ws.subscribe(
-      { operationName: request.name, query: request.text, variables: request.variables },
+      options?.persisted ? { query: "", ...payload } : payload,
       {
         next: (value: GraphQLResponse) => sink.next(value),
         error: (error) => {
-          if (endsConnection(error)) retired = true
+          if (Array.isArray(error) && error.some((e) => ["SUBSCRIPTION_SCHEMA_RELOAD", "SERVICE_UNAVAILABLE"].includes(e?.extensions?.code)))
+            retired = true
           release()
           sink.error(error)
         },
@@ -195,28 +228,34 @@ export function graphqlWsSubscribe(
  * once, before graphql-ws retries a 4403 by itself (see `LiveOptions.unauthenticated`). A later `connected` event, from a
  * connection the server accepted, starts it again.
  */
-export function graphqlWsTransport(ws: GraphQLWsClientLike): {
+export function graphqlWsTransport(
+  ws: GraphQLWsClientLike,
+  options?: GraphQLWsTransportOptions
+): {
   readonly subscribe: (request: OperationRequest, sink: SubscriptionSink) => () => void
   readonly connection: LiveConnection
 } {
-  let state: LiveSocketState = "closed"
+  let state: LiveSocketState = ws.on ? "closed" : "unknown"
   const listeners = new Set<(change: { readonly reconnected: boolean; readonly closeCode?: number }) => void>()
   const set = (next: LiveSocketState, reconnected = false, closeCode?: number) => {
     state = next
-    for (const listener of [...listeners]) listener(closeCode === undefined ? { reconnected } : { reconnected, closeCode })
+    const change = closeCode === undefined ? { reconnected } : { reconnected, closeCode }
+    for (const listener of [...listeners]) listener(change)
   }
   if (ws.on) {
     ws.on("connecting", () => set("connecting"))
-    ws.on("connected", (_socket: unknown, _payload: unknown, wasRetry: boolean) => set("connected", wasRetry === true))
+    ws.on("connected", (_socket: unknown, payload: unknown, wasRetry: boolean) => {
+      const value = (payload as { graphqlOrmInterpretation?: unknown } | null)?.graphqlOrmInterpretation
+      if (typeof value === "string" && value) options?.onInterpretation?.(value)
+      set("connected", wasRetry === true)
+    })
     ws.on("closed", (event: unknown) => {
       const code = (event as { code?: unknown } | null)?.code
       set("closed", false, typeof code === "number" ? code : undefined)
     })
-  } else {
-    state = "unknown"
   }
   return {
-    subscribe: graphqlWsSubscribe(ws),
+    subscribe: graphqlWsSubscribe(ws, options),
     connection: {
       state: () => state,
       subscribe(listener) {

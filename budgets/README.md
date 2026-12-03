@@ -1,6 +1,6 @@
 # CI budgets
 
-Run `pnpm install`, `pnpm exec playwright install --with-deps chromium`, then `pnpm budgets`.
+Run `pnpm install`, `pnpm exec playwright-core install --with-deps chromium`, then `pnpm budgets`.
 This builds the package and runs independently of `pnpm check`. Node is launched with
 `--expose-gc`. No generated schema, browser bundle or report is written into the repository.
 

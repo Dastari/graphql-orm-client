@@ -172,7 +172,7 @@ describe("@skip and @include evaluated with the operation's variables", () => {
       `fragment Maybe on Widget { Note @include(if: $detail) }`,
       `query A($detail: Boolean = true) { Widget(Id: "w1") { ...Maybe } }`,
       `query B($detail: Boolean!) { Widget(Id: "w1") { ...Maybe } }`,
-    ])
+    ], { onWarning: () => {} })
     expect(same.fragments.Maybe!.selections.find((selection) => selection.kind === "scalar" && selection.fieldName === "Note")?.conditions)
       .toEqual([{ directive: "include", if: { variable: "detail", default: true } }])
   })

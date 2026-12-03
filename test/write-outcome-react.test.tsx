@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 import { act, renderHook } from "@testing-library/react"
-import { expect, it } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createClient } from "../src/client.js"
 import { ClientProvider, useMutation } from "../src/react/index.js"
 import { mockNetwork, ops } from "./fixtures.js"
+
+beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}) })
+afterEach(() => { vi.restoreAllMocks() })
 
 it("step-up retry is explicit and uses fresh variables, with no replay", async () => {
   let admitted = false

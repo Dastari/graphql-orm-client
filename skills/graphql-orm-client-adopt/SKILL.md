@@ -26,6 +26,10 @@ The client only works against graphql-orm services and their router.
    `scalars`; `keys` for composite or non-`Id` keys on types without `NodeId`; `versions` only for a version field other than graphql-orm's `RecordVersion`, or `null` to stop selecting it). A `versions`
    field must be `Int` or `Float`, or generation fails; for a decimal integer sent as a string write
    `{ "field": "Revision", "compare": "decimal" }`.
+   When the service exports `GraphqlClientMetadata` v1 JSON (`schema_roots!(client_metadata: true)`), point `clientMetadata`
+   (a file path or array of paths, watched by `generate --watch`) at it so the compiler restricts live streams to carried
+   fields, populates lifetimes, and validates/derives `@batch` relations. Set `persistedManifest` to a JSON file path to emit
+   the router's sorted `{ "<sha256>": "<operation text>" }` persisted documents manifest (verified by `generate --check`).
    Run `graphql-orm-client generate` (`generate --watch` keeps it running and regenerates on each change), and run
    `generate --check` in CI. With `typescript` installed, a `graphql()` call inside a comment or another string isn't a document; without it, every call is. Write every document with
    the generated `graphql()`, one operation or fragment per call, so each carries its own types
@@ -36,8 +40,12 @@ The client only works against graphql-orm services and their router.
 4. **Network.** Use `createHttpNetwork({ url })` for queries and mutations (a same-origin BFF
    where the project has one; pass `headers` or a wrapped `fetch` for auth). For subscriptions,
    create a graphql-ws client, authenticate it in `connectionParams`, and pass
-   `live: { artifacts: live, ...graphqlWsTransport(ws) }`. It reads open queries again after a
-   reconnect, because missed events aren't replayed yet.
+   `live: { artifacts: live, ...graphqlWsTransport(ws) }`. After a reconnect, streams on services
+   with `changed_replay` and `changed_started` resume with their last cursor, and all other live
+   types read open queries again automatically.
+   Pass `persisted: "documentId"` or `"apq"` to `createHttpNetwork` and `graphqlWsTransport` when the router enforces
+   persisted documents from `persistedManifest`. Pass `onInterpretation(fingerprint)` to observe the router's
+   `graphql-orm-interpretation` HTTP header and `connection_ack.graphqlOrmInterpretation` payload.
    Write a custom `Network` only when the project needs something these don't do.
 5. **Provider.** Wrap the application in `ClientProvider` from `graphql-orm-client/react`.
 6. **Routes.** Each route that shows data owns one root query. Start it in the route loader

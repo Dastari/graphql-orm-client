@@ -319,6 +319,97 @@ describe("the store inspector", () => {
     client.dispose()
   })
 
+  it("detaches cancelRereads on dispose and close, and captures full events and marks after re-attach", async () => {
+    const { client, clock, streams, inspector } = setup({ minRereadMs: 5000 })
+    const page = client.watchQuery(TicketPage, { Id: "t1" })
+    page.open()
+    await clock.tick(1)
+    const resource = [...client["resources"].values()][0]!
+    const prototypeCancel = resource.cancelRereads
+    const tappedOnEvent = client.live!["onEvent"]
+    expect(Object.hasOwn(resource, "cancelRereads")).toBe(false)
+
+    const childDeleted = () => streams.one("LiveTicket").emit(ticket("t1"), { action: "DELETED", changeKind: "PROPAGATED" })
+    childDeleted()
+    await clock.tick(1)
+    // Second event marks the query and waits out minRereadMs, wrapping cancelRereads.
+    childDeleted()
+    expect(Object.hasOwn(resource, "cancelRereads")).toBe(true)
+    expect(resource.cancelRereads).not.toBe(prototypeCancel)
+
+    // Disposing while open detaches executeResponse, onEvent, and cancelRereads cleanly.
+    inspector.dispose()
+    expect(inspector.active).toBe(false)
+    expect(Object.hasOwn(client, "executeResponse")).toBe(false)
+    expect(client.live!["onEvent"]).not.toBe(tappedOnEvent)
+    expect(Object.hasOwn(resource, "cancelRereads")).toBe(false)
+    expect(resource.cancelRereads).toBe(prototypeCancel)
+
+    // Let the pending re-read finish while detached.
+    await clock.tick(5000)
+    expect(inspector.reads()).toEqual([])
+
+    // Re-attach a second inspector: full read, write, and event/mark capture works with no wrapper stacking.
+    const second = inspect(client, { enabled: true })
+    const secondEvents: InspectorEvent[] = []
+    second.subscribe((event) => secondEvents.push(event))
+    await clock.tick(5000)
+    childDeleted()
+    await clock.tick(1)
+    expect(second.reads()).toMatchObject([{ operation: "TicketPage", cause: "event", typename: "Ticket" }])
+    expect(secondEvents.filter((event) => event.type === "read")).toHaveLength(1)
+    expect(Object.hasOwn(resource, "cancelRereads")).toBe(true)
+
+    // A refetch between event and delayed re-read still preserves the event mark on the re-attached inspector.
+    childDeleted()
+    await page.refetch()
+    await clock.tick(5000)
+    expect(second.reads().map((read) => read.cause + (read.typename ? `:${read.typename}` : ""))).toEqual([
+      "event:Ticket",
+      "manual",
+      "event:Ticket",
+    ])
+    second.dispose()
+    expect(Object.hasOwn(resource, "cancelRereads")).toBe(false)
+    expect(resource.cancelRereads).toBe(prototypeCancel)
+
+    // A third inspector: closing the query drops its mark and unwraps cancelRereads back to the prototype.
+    const third = inspect(client, { enabled: true })
+    await clock.tick(5000)
+    childDeleted()
+    await clock.tick(1)
+    childDeleted()
+    expect(Object.hasOwn(resource, "cancelRereads")).toBe(true)
+    page.close()
+    expect(Object.hasOwn(resource, "cancelRereads")).toBe(false)
+    expect(resource.cancelRereads).toBe(prototypeCancel)
+
+    // Re-opening after close has no stale event mark left behind.
+    page.open()
+    await clock.tick(1)
+    client.store.delete(encodeNodeId("Ticket", ["t1"]))
+    client.store.publish()
+    await clock.tick(5000)
+    expect(third.reads().map((read) => read.cause + (read.typename ? `:${read.typename}` : ""))).toEqual([
+      "event:Ticket",
+      "first",
+      "stale",
+    ])
+
+    // Something else wraps cancelRereads after the inspector: detaching leaves the outer wrapper intact.
+    await clock.tick(5000)
+    childDeleted()
+    expect(Object.hasOwn(resource, "cancelRereads")).toBe(true)
+    const wrapped = resource.cancelRereads
+    const outer = vi.fn(function (this: typeof resource) { return wrapped.call(this) })
+    resource.cancelRereads = outer
+    third.dispose()
+    expect(resource.cancelRereads).toBe(outer)
+    page.close()
+    expect(outer).toHaveBeenCalledTimes(1)
+    client.dispose()
+  })
+
   it("never attaches in production, and attaches by default only where the bundle says development or tests", () => {
     const client = createClient({ network: createMockNetwork({ schema }) })
     vi.stubEnv("NODE_ENV", "production")

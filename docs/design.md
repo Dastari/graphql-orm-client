@@ -1,30 +1,56 @@
 # Design
 
-Status: partly built. Implemented and tested:
-- the compiler (`compile` from `graphql-orm-client/compiler`);
+Status: built for the core client, compiler, live layer, React bindings, and optional subpaths. Implemented and tested:
+- the compiler (`compile`, `generate`, `generateArtifacts`, `buildPersistedManifest`, `formatPersistedManifest` from `graphql-orm-client/compiler`), with optional `GraphqlClientMetadata` v1 (`clientMetadata`) and persisted document manifests (`persistedManifest`);
 - NodeId;
-- the store: normalisation, version ordering, masked reads, subscriptions, retention and garbage collection, disposal;
-- `Client`: `execute`, `watchQuery`, `watchPagedQuery`, `preload`, `loadQuery`, `query`, `mutate`, `subscribe`
-  and `refetchQueries`;
-- transport: `createHttpNetwork` (GraphQL over HTTP) and `graphqlWsTransport` (a graphql-ws
-  client for the live layer);
-- `readFragment`;
-- React: `ClientProvider`, `useQuery`, `useLoadedQuery`, `useSuspenseLoadedQuery`, `usePagedQuery`, `useFragment`, `useFragmentList`,
-  `useMutation` and `useSubscription`;
-- the live layer: `compile(...).live`, `LiveManager`, `createClient({ live })`, and opt-in back-off for refused streams;
-- the generator: `graphql-orm-client generate` with `--check`. It emits typed artifacts, masked
-  reference types, the `live` artifacts and an overloaded `graphql()`.
-
-- pagination: `@connection` (keyset or offset), `loadMore`, `hasMore` and `loadingMore`;
+- the store: normalisation, version ordering, masked reads, conditional selections (`@skip`/`@include`), fragment arguments (`@argumentDefinitions`/`@arguments`), subscriptions, retention and garbage collection, disposal;
+- `Client`: `execute`, `watchQuery`, `watchPagedQuery`, `preload`, `loadQuery`, `query`, `mutate`, `mutateOutcome`, `subscribe`, `refetchFragment` (with `nodes` batching) and `refetchQueries` (including by variables);
+- transport: `createHttpNetwork` (GraphQL over HTTP, read/write bounds, `persisted: "documentId" | "apq"`, `onInterpretation`) and `graphqlWsTransport` / `graphqlWsSubscribe` (graphql-ws client for the live layer, `persisted`, `onInterpretation`, 4401/4403 authentication close handling);
+- `readFragment`, `hasFragment`, `classifyError`, `classifyErrors`, `classifyMutationResult` and `errorsAtPath`;
+- React: `ClientProvider`, `useQuery`, `useLoadedQuery`, `useSuspenseLoadedQuery`, `usePagedQuery`, `useFragment`, `useFragmentList`, `useRefetchableFragment`, `useMutation`, `useSubscription`, `useLiveHealth` and `useEphemeralStream`;
+- the live layer: `compile(...).live`, `LiveManager`, `createClient({ live })`, full→thin fallback (`INVALID_INPUT` / `SUBSCRIPTION_SELECTION_UNSUPPORTED`), `changed_started` immediate confirmation, `changed_replay` cursor resume and `SUBSCRIPTION_REPLAY_RESET` recovery, `key_only_deletes`, `PROPAGATED` delete re-reads, refusal back-off, list streams, and burst repair;
+- the generator and CLI: `graphql-orm-client generate` (`--check`, `--watch`, `persistedManifest`, `clientMetadata`), `schema pull`, `doctor`, and `skills`;
+- pagination: `@connection` (keyset or offset, several lists per query, `CURSOR_INVALID` restart), `loadMore`, `restart`, `hasMore` and `loadingMore`;
 - page-number navigation: `@paged`, `watchPagedQuery` and `usePagedQuery`;
-- optimistic mutations, `no-store` mutations, interval polling, and the live polling fallback;
-- `@refetchable` fragments: `client.refetchFragment` and `useRefetchableFragment`;
-- a development store inspector: `inspect` from `graphql-orm-client/inspector` (see [Store inspector](#store-inspector-r31));
-- per-type freshness for `store-or-network` reads: `installFreshness` from `graphql-orm-client/freshness` (see [Freshness](#freshness-r30)).
+- optimistic mutations, `no-store` mutations, `@sensitive` operations, interval polling, and the live polling fallback;
+- optional entry points: `graphql-orm-client/relations` (`@batch`), `graphql-orm-client/read-all` (`readAll`), `graphql-orm-client/streams` (`createStream`), `graphql-orm-client/persistence` (`persistClient`), `graphql-orm-client/freshness` (`installFreshness`, see [Freshness](#freshness-r30)), `graphql-orm-client/inspector` (`inspect`, see [Store inspector](#store-inspector-r31)), and `graphql-orm-client/test`.
 
-Proposed, not built: a Suspense read for a query started at render, the `scope` store option, sending operations by persisted hash,
-batching writes per tick, refetching a parent on a `PROPAGATED` event, and marking records stale after a failed lookup. Sections below label these. What the client still
+Proposed, not built: a Suspense read for a query started at render, the `scope` store option,
+batching writes per tick, and marking records stale after a failed lookup. Sections below label these. What the client still
 needs is in [requirements.md](requirements.md).
+
+## Contents
+
+- [Goals](#goals)
+- [Fragments and roots](#fragments-and-roots)
+- [Schema snapshots](#schema-snapshots)
+- [Compiler](#compiler)
+- [Store](#store)
+- [Live layer](#live-layer)
+- [Mutations](#mutations)
+- [Polling](#polling)
+- [Pagination](#pagination)
+- [Refetching a fragment](#refetching-a-fragment)
+- [Imperative reads](#imperative-reads)
+- [Plain subscriptions](#plain-subscriptions)
+- [Coming from Apollo](#coming-from-apollo)
+- [Security](#security)
+- [Several windows (R19) and budgets (R22)](#several-windows-r19-and-budgets-r22)
+- [Ephemeral streams (R11)](#ephemeral-streams-r11)
+- [Project build policies (R5)](#project-build-policies-r5)
+- [Live generation setting (R1)](#live-generation-setting-r1)
+- [Bounded read-all (R14)](#bounded-read-all-r14)
+- [Generated aggregates and counts (R15)](#generated-aggregates-and-counts-r15)
+- [Deleted records (R16)](#deleted-records-r16)
+- [Lifetime (R17)](#lifetime-r17)
+- [Freshness (R30)](#freshness-r30)
+- [Persistence (R17)](#persistence-r17)
+- [Batched relation reads (R13)](#batched-relation-reads-r13)
+- [Burst repair reads](#burst-repair-reads)
+- [Read and stream counters](#read-and-stream-counters)
+- [Store inspector (R31)](#store-inspector-r31)
+- [Zero keyed subscription cap](#zero-keyed-subscription-cap)
+- [Pre-1.0 deprecation schedule](#pre-10-deprecation-schedule)
 
 ## Goals
 
@@ -355,8 +381,37 @@ artifact per root:
 
 - **Query text.** The flattened operation, sent as is. A fragment with arguments is in it once per argument set
   ([fragment arguments](#fragment-arguments-r28)).
-- **Hash.** sha256 of the text. Proposed: registering it with a router allow-list and sending the
-  hash instead of the text. `createHttpNetwork` sends the text today.
+- **Hash and persisted documents.** sha256 of the exact operation text. Setting `persistedManifest` in
+  `graphql-orm-client.config.json` (or `GenerateOptions.persistedManifest`) writes a deterministic,
+  lexicographically sorted `{ "<64-hex-sha256>": "<operation text>" }` JSON file matching
+  `graphql-orm-router`'s persisted documents manifest format (graphql-orm#669, #676). The manifest collects every wire
+  operation the application can send: queries, mutations, plain subscriptions, full and thin live
+  subscriptions, `@refetchable` `node` and `nodes` queries, and `@batch` relation queries.
+  `buildPersistedManifest(compiled)` and `formatPersistedManifest(compiled)` expose the same output
+  programmatically, and `generate --check` checks that both the generated module and the manifest are
+  up to date. At run time, `createHttpNetwork`, `graphqlWsSubscribe` and `graphqlWsTransport` take
+  `persisted: "documentId"` (sends `{ documentId: request.hash }` instead of `query`) or
+  `persisted: "apq"` (sends `{ extensions: { persistedQuery: { version: 1, sha256Hash: request.hash } } }`
+  instead of `query`); omit `persisted` to send `query` text.
+- **Client metadata (`clientMetadata`).** `CompileOptions.clientMetadata`, `GenerateOptions.clientMetadata` and
+  `clientMetadata` in `graphql-orm-client.config.json` (a path or array of paths, watched by `generate --watch`)
+  accept graphql-orm's build-time `GraphqlClientMetadata` v1 JSON (`schema_roots!(client_metadata: true)`,
+  graphql-orm#340, #670, #672). Multiple documents merge by `entity_name`. The compiler validates the document
+  version (`1`) and structure, then uses it for three things:
+  - `changed_stream`: uses `root_field` when `liveField` is not set, and restricts full live stream projections to
+    `carried_fields` at build time so computed, relation or policy-excluded fields never enter the stream (avoiding
+    a runtime full→thin refusal) and trigger holder re-reads directly.
+  - `lifetime`: populates default `lifetimes` policies from `field` and `encoding` (`rfc3339_utc` → `rfc3339`,
+    `unix_seconds` → `unix-seconds`, `unix_milliseconds` → `unix-milliseconds`, `sqlite_utc_text` → `sqlite-utc`).
+    Explicit `lifetimes` entries override metadata per type.
+  - `relationships`: validates `@batch` directives against `key_mapping` (`not_batchable`, `no_exposed_key`, or
+    `target_filterable: false` fail compilation with the metadata reason), and lets `@batch` omit `foreignKey`
+    and `key` when the relationship has a single-field batchable, filterable mapping.
+- **Server interpretation fingerprint.** `createHttpNetwork({ ..., onInterpretation })` calls `onInterpretation(fingerprint)`
+  whenever an HTTP response carries a non-empty `graphql-orm-interpretation` header, and
+  `graphqlWsTransport(ws, { onInterpretation })` calls it on `connected` when `connection_ack`'s payload carries a
+  non-empty string `graphqlOrmInterpretation` (graphql-orm#671). Applications can use it to observe server semantic
+  revisions or validate `serverRelease`.
 - **Normalisation map.** Where each record sits in the response, its type and its key fields,
   so the store can split the response into records without guessing.
 - **Fragment readers.** One per fragment: the fields to read from the store and the child
@@ -520,9 +575,12 @@ records already have streams do not receive a confirming read. This adds a reque
 first load. Set `live: { settleMs: false }` to disable these reads and restore the previous request
 cost; overlap and reconnect recovery remain enabled.
 
-**This narrows the gap; it does not close it against a real server.** There is no per-subscribe
-acknowledgement, and waiting a bounded time proves nothing about admission. A server started signal
-is still needed (see the contract). Versioned writes reject older snapshots delivered by overlapping
+**Without a server started signal, this narrows the gap rather than closing it.** Older servers provide no
+per-subscribe acknowledgement, so waiting a bounded time proves nothing about admission. When the server enables
+`changed_started = true` (graphql-orm 0.172.0, #341) — exposing an optional `Boolean` `Started`/`started` argument and
+payload field on `<Type>Changed` — the compiler passes `Started: true` and selects `Started` (`LiveArtifact.startedField`).
+Receiving `{ Started: true }` transitions the stream immediately from `unconfirmed` to `live` without incrementing burst
+counters or writing a record. Versioned writes reject older snapshots delivered by overlapping
 streams or reads. An identical unversioned snapshot is harmless, but without versions the last write
 to arrive wins, so a stale confirming read can overwrite an event. Disposal cancels overlap and
 confirming timers, closes both generations, and prevents late event writes.
@@ -530,24 +588,39 @@ confirming timers, closes both generations, and prevents late event writes.
 1. **Collect.** After a root's query resolves, the live layer collects the `NodeId`s of
    records read by `@live` fragments that are still retained.
 2. **Subscribe.** It subscribes to each type's generated `<Entity>Changed` subscription for
-   those keys, with a flattened full projection: keys, version and scalars without arguments.
-   Relations, composite fields and `NodeId` are excluded. An `INVALID_INPUT` refusal switches the
+   those keys, with a flattened full projection: keys, version and scalars without arguments
+   (further restricted to `changed_stream.carried_fields` when `clientMetadata` is supplied).
+   Relations, composite fields and `NodeId` are excluded. An `INVALID_INPUT` or
+   `SUBSCRIPTION_SELECTION_UNSUPPORTED` (graphql-orm 0.171.0, #342) refusal switches the
    type to its keys-only thin projection for the lifetime of this client; thin refusal uses the
    normal refusal window. Health retains reason `selection-refused` while using thin.
 3. **Write and mark stale.** An event writes what it carries, ordered by version. A holder whose
    fragments select omitted fields re-reads, including when a relation link changes. Every thin
-   event re-reads holders. Without a carried version, writes remain last-arrival-wins.
+   event re-reads holders. When `key_only_deletes` is enabled (graphql-orm 0.187.0, #666), the
+   compiler selects `Id` (single-key) or `Key { ... }` (composite-key) on the event payload
+   (`LiveArtifact.idField` / `keyField`); a `DELETED` event with `Entity: null` then identifies
+   and deletes the record from `Id`/`Key` (or re-reads holders on `ChangeKind: PROPAGATED`)
+   without needing a deleted-preimage grant. Without a carried version, writes remain
+   last-arrival-wins.
 
 4. **Recover.** graphql-orm (0.88) ends a `Changed` stream that lost events with one error,
    `SUBSCRIPTION_CONTINUITY_LOST` (the subscriber fell behind the event channel) or
-   `SUBSCRIPTION_SOURCE_CLOSED`. After a random delay below `live.resyncJitterMs` (default
-   1 s), the live layer subscribes again, then refetches the roots that show that type. See
+   `SUBSCRIPTION_SOURCE_CLOSED`. When the server enables `changed_replay = true` (graphql-orm
+   0.221.0, #668) — exposing an optional `String` `After`/`after` argument and payload
+   `Cursor`/`cursor` field — the compiler declares `$After` and selects `Cursor`
+   (`LiveArtifact.afterArg` / `cursorField`). When both `afterArg` and `startedField` are
+   present, the live layer tracks the latest cursor per active stream, resumes with `After` on
+   reconnect or restart (skipping the reconnect full refetch for types whose active streams all
+   resumed with cursors), and on `SUBSCRIPTION_REPLAY_RESET` clears the stored cursor, restarts
+   without `After`, and refetches affected holders. After a random delay below `live.resyncJitterMs` (default
+   1 s), the live layer subscribes again, then refetches the roots that show that type (unless
+   cursor replay resumed every stream for the type). See
    [Ended streams](#ended-streams): every other end the client didn't ask for takes the same path. A
    stream the server refuses can be held back for a window instead (see
    [Refused streams](#refused-streams)). When graphql-ws reconnects by itself, without ending the
-   stream, `graphqlWsTransport` reads the open queries that hold live records again; with plain
-   `graphqlWsSubscribe` the application calls `client.refetchActive()` from its `connected` event, until the
-   server supports replay from a sequence number.
+   stream, `graphqlWsTransport` resumes replay-capable streams with their cursors and reads open
+   queries holding live records for types without replay; with plain `graphqlWsSubscribe` the
+   application calls `client.refetchActive()` from its `connected` event.
 5. **Release.** When records are released, it narrows or ends the subscriptions.
 
 Polling remains for state that emits no events (in-memory server state) and when the number
@@ -614,8 +687,9 @@ type: `restarting`, `restartAttempts`, and `lastEnd` with its `reason`, `code` a
 | `lastEnd.reason` | What ended it |
 | --- | --- |
 | `reload` | `SUBSCRIPTION_SCHEMA_RELOAD`: the router retired the graph the connection selected |
-| `lost` | `SUBSCRIPTION_CONTINUITY_LOST` or `SUBSCRIPTION_SOURCE_CLOSED` |
-| `unavailable` | `SERVICE_UNAVAILABLE`, which a connection on a retired graph answers to every subscribe |
+| `lost` | `SUBSCRIPTION_CONTINUITY_LOST`, `SUBSCRIPTION_SOURCE_CLOSED`, or `SUBSCRIPTION_REPLAY_RESET` (which clears the stored replay cursor and refetches) |
+| `unavailable` | `SERVICE_UNAVAILABLE`, `SUBGRAPH_UNAVAILABLE`, or `SUBSCRIPTION_LIMIT_EXCEEDED` |
+| `unauthenticated` | Socket closed with 4401 or 4403 (stops retries until `client.reconnectLive()` or a new accepted socket) |
 | `refused` | GraphQL errors answered the subscribe and no event ever arrived |
 | `errored` | GraphQL errors ended a stream that had delivered events |
 | `transport` | The socket failed or ran out of reconnect attempts: not GraphQL errors |
@@ -664,8 +738,8 @@ with no live layer. `client.subscribeLiveHealth(listener)` and `useLiveHealth(ty
 
 | `state` | Meaning |
 | --- | --- |
-| `live` | A stream is open and has delivered an event since it started |
-| `unconfirmed` | Subscribed and not refused, with no event yet. Nothing confirms a subscribe, so a quiet stream can't be told from an unanswered one |
+| `live` | A stream is open and has delivered an event or a `Started: true` signal since it started |
+| `unconfirmed` | Subscribed and not refused, with no event or `Started` signal yet. Without `changed_started`, a quiet stream can't be told from an unanswered one |
 | `connecting` | Starting or restarting, or its socket is reconnecting |
 | `polling` | No stream covers the records and a poll does; `reason` says why |
 | `refused` | The server refused the stream and nothing refreshes the records |
@@ -680,7 +754,7 @@ with no live layer. `client.subscribeLiveHealth(listener)` and `useLiveHealth(ty
 - `socket` is `unknown` unless the transport reports it. `graphqlWsTransport(ws)` does, and with it a socket
   that recovers by itself reads the queries holding live records again, which `graphqlWsSubscribe` leaves to
   the application. A stream on a socket that's down is `connecting`.
-- `selection-refused` means the code was `INVALID_INPUT`, which the server also uses for other invalid input.
+- `selection-refused` means the code was `SUBSCRIPTION_SELECTION_UNSUPPORTED` (graphql-orm 0.171.0) or `INVALID_INPUT` (which older servers also use for other invalid input).
 - `identity-mismatch` means a record's server `NodeId` isn't what its key fields encode to in any order. A stream event has only key fields to identify its record, so its events could never reach the record: the type opens no stream and its holders poll. Key order alone doesn't cause it: the served schema doesn't give that order (introspection through router 0.8.1 at `graphql-orm-v0.90.1` lists `SlotKeyInput` as `Name, Site` for a key the server encodes as `Site, Name`), so the client finds it by exact match against a record's `NodeId`, without decoding it.
 - Listeners hear about a change once per tick, and a new `lastEventAt` alone at most once a second.
 - `live.onDiagnostic` is called once per fragment and reason when a `@live` fragment settles into `refused`,
@@ -733,10 +807,14 @@ also defines 4403 (Forbidden). Reconnecting with the same credentials can't work
 each one against the schema the router serves, and opens each stream on one connection for up to `--stream-ms`.
 A `Keys` stream opens with an empty list, which graphql-orm admits and which matches no rows; an optional `Key`
 opens with none, so it can receive events it ignores. A required `Key` can't be opened without naming a record, so
-it reports `unknown`. Only an event earns `admitted`: a quiet stream is `not-refused`. Full refused with `INVALID_INPUT`
-is retried using thin: the verdict is `fallback-admitted` or `fallback-not-refused`. Working fallback
+it reports `unknown`. When the served schema's `<Type>Changed` field supports `Started`/`started` (`changed_started = true`,
+graphql-orm 0.172.0), the doctor automatically adds `Started: true` and selects `Started` in its probe, so an admitted quiet
+stream confirms immediately as `admitted` instead of waiting `--stream-ms`. Without `changed_started`, only an event earns
+`admitted` and a quiet stream is `not-refused`. Full refused with `INVALID_INPUT` or `SUBSCRIPTION_SELECTION_UNSUPPORTED`
+is retried using thin: the verdict is `fallback-admitted` or `fallback-not-refused` (when refused without a thin fallback,
+`SUBSCRIPTION_SELECTION_UNSUPPORTED` reports `the stream selection is unsupported by the server`). Working fallback
 passes normally; `--strict` also fails `fallback-not-refused`, preserving the uncertainty rule. `SUBSCRIPTION_SCHEMA_RELOAD`,
-`SERVICE_UNAVAILABLE` and `SUBSCRIPTION_LIMIT_EXCEEDED` report `unknown`, not `refused`. One function (`assertReadOnly`)
+`SERVICE_UNAVAILABLE`, `SUBGRAPH_UNAVAILABLE` and `SUBSCRIPTION_LIMIT_EXCEEDED` report `unknown`, not `refused`. One function (`assertReadOnly`)
 guards everything it sends. Credentials come only from named environment variables and aren't in its output.
 
 A type with no usable stream in the snapshot is `polling` when every live fragment on it polls by design: it
@@ -1274,28 +1352,33 @@ the hook queues no replay and holds no credential. Supply `reconcile: () => clie
 and report `reread`, `failed`, or `unavailable` when no record/read is known.
 A re-read observes current state; it does not prove this write committed.
 
-The classifier requires evidence: all selected root results with `Success: true` and no errors
-confirm a write. Explicit server `extensions.outcome: "refused"` / `"failed"` distinguish those
-outcomes; these two signals are proposed server contract additions and tested with mocks.
+The classifier requires evidence: all selected root results with `Success: true` (or camelCase `success: true`) and no errors
+confirm a write. Explicit server `extensions.outcome` values — `"committed"` (mapped to `confirmed`), `"refused"` and `"failed"`
+(graphql-orm 0.171.0 `mutation_error_outcome(true)`, #371; router 0.17.0 `refusalOutcome: true`, #764) — distinguish those
+outcomes when every error carries the same value; `"unknown"` or mixed values stay `unconfirmed`.
+Note: from graphql-orm-router 0.20.0, `maskSubgraphErrors` modes `"allowlist-by-code"` and `"none"` strip `extensions.outcome`
+from subgraph errors, so hosts relying on subgraph `extensions.outcome` must keep the default `"all"` (see [the contract](graphql-orm-contract.md#write-outcomes-r10)).
 A transport can mark an error as coming before the send with `markNotSent`, as `createHttpNetwork` does for a failed `headers()`; that, or cancellation before sending, is failed. The thrown error is unchanged.
 Connection loss, cancellation after send, HTTP errors, partial errors and GraphQL `data: null`
 are unconfirmed. Neither HTTP status nor error message text proves a refusal. Missing Success,
 `Success: false`, and mixed multi-root outcomes are conservatively unconfirmed.
 
 A response with no `data` key is refused only when every error's `extensions.code` is a known pre-execution failure
-([#62](https://github.com/Dastari/graphql-orm-client/issues/62)). GraphQL over HTTP says such a response means execution never
+([#62](https://github.com/Dastari/graphql-orm-client/issues/62)) — or when `extensions.outcome: "refused"` is present
+(router 0.17.0 `refusalOutcome: true`, #764). GraphQL over HTTP says such a response means execution never
 started, but Hive Router doesn't keep to that: its pipeline error handler (`pipeline/error.rs`, `handle_pipeline_error`) answers
 every pipeline error with `{ errors }` and no `data`, including `PLAN_EXECUTION_FAILED`, which can follow a subgraph's commit, and
-`GATEWAY_TIMEOUT`, whose timer covers execution. The known codes, read from Hive Router 0.2.19, which graphql-orm-router 0.8.1 and
-0.15.5 both pin, and from graphql-orm-router's own hooks at those two versions:
+`GATEWAY_TIMEOUT`, whose timer covers execution. The fallback pre-execution code list, read from Hive Router 0.2.19 and
+graphql-orm-router's own hooks through router 0.23.0:
 
 | Group | Codes |
 | --- | --- |
 | Request body | `BAD_REQUEST` (the JSON body didn't parse), `PAYLOAD_TOO_LARGE_CONTENT_LENGTH`, `PAYLOAD_TOO_LARGE_BODY_STREAM` |
-| Parse, variables, validation | `GRAPHQL_PARSE_FAILED`, `OPERATION_RESOLUTION_FAILURE`, `BAD_USER_INPUT`, `GRAPHQL_VALIDATION_FAILED`, and the validation rule names Hive sends as the code (the 25 default rules of graphql-tools 0.5.8: `FieldsOnCorrectType`, `KnownArgumentNames`, `ValuesOfCorrectType` and the rest) |
-| Authentication, authorization | graphql-orm-router's `UNAUTHENTICATED` and `FORBIDDEN`, sent from its request, analysis and execute hooks before any subgraph is called; Hive's `UNAUTHORIZED_FIELD_OR_TYPE` (reject mode, checked before planning) |
+| Parse, variables, validation | `GRAPHQL_PARSE_FAILED`, `OPERATION_RESOLUTION_FAILURE`, `BAD_USER_INPUT`, `GRAPHQL_VALIDATION_FAILED`, `SUBSCRIPTIONS_NOT_SUPPORTED`, `MUTATION_NOT_ALLOWED_OVER_HTTP_GET`, and the validation rule names Hive sends as the code (the 25 default rules of graphql-tools 0.5.8: `FieldsOnCorrectType`, `KnownArgumentNames`, `ValuesOfCorrectType` and the rest) |
+| Authentication, authorization | graphql-orm-router's `UNAUTHENTICATED`, `FORBIDDEN` and `INTROSPECTION_DISABLED`, sent from its request, analysis and execute hooks before any subgraph is called; Hive's `UNAUTHORIZED_FIELD_OR_TYPE` (reject mode, checked before planning) |
 | Persisted documents | `PERSISTED_DOCUMENT_NOT_FOUND`, `PERSISTED_DOCUMENT_ID_REQUIRED`, `PERSISTED_DOCUMENT_EXTRACTION_FAILED` |
-| Limits | graphql-orm-router's `OPERATION_LIMIT_EXCEEDED` |
+| Limits | graphql-orm-router's `OPERATION_LIMIT_EXCEEDED` and `REQUEST_TOO_LARGE` |
+| Misconfiguration | graphql-orm-router's `SUBSCRIPTION_ADMISSION_REQUIRED` and `INPUT_VALIDATION_REQUIRED` |
 
 Any other code, an error with no code, or a body with no `data` and no errors (`{}`) leaves it unconfirmed. Some of Hive's other pre-execution codes are left out to keep the
 main bundle small, at the cost of a needless re-read: request errors `createHttpNetwork` doesn't cause (method, content type, GET,
@@ -1341,39 +1424,46 @@ their own bounds and must not automatically retry mutations.
 
 ### Classifying errors (R26)
 
-`classifyError(error)` and `classifyErrors(error)`, from the main entry, take what a read or write failed with: a
-`QueryState.error`, what `mutate` or `commit` rejected with, `QueryState.errors`, or one GraphQL error. `classifyErrors` gives one
-entry per GraphQL error, in order; `classifyError` gives the first, or null for nothing. Each entry has a `kind`, the `code` as sent,
-`message`, `path`, graphql-orm's `correlationId`, an `HttpError`'s `status`, and `writeOutcome` (`extensions.outcome` as sent).
-Missing fields are null, never guessed.
+`classifyError(error)`, `classifyErrors(error)` and `classifyMutationResult(result)`, from the main entry, classify read and write
+failures without reading message text. `classifyError` / `classifyErrors` take a `QueryState.error`, what `mutate` or `commit`
+rejected with, `QueryState.errors`, or one GraphQL error. `classifyErrors` gives one entry per GraphQL error, in order;
+`classifyError` gives the first, or null for nothing. Each `ClassifiedError` has a `kind`, the `code` as sent, `reason`
+(`extensions.reason`, such as `AUTHORIZED_PAGE_CURSOR_EXPIRED`), `message`, `path`, graphql-orm's `correlationId`, an
+`HttpError`'s `status`, and `writeOutcome` (`extensions.outcome` as sent). Missing fields are null, never guessed.
 
 | Kind | From |
 | --- | --- |
-| `invalid-input` | `INVALID_INPUT`; the router's `GRAPHQL_VALIDATION_FAILED` |
-| `unauthenticated`, `forbidden` | The codes of those names; HTTP 401 and 403 with no GraphQL body |
+| `invalid-input` | `INVALID_INPUT`, `SUBSCRIPTION_SELECTION_UNSUPPORTED`; the router's `GRAPHQL_VALIDATION_FAILED`, `SUBSCRIPTIONS_NOT_SUPPORTED`, `MUTATION_NOT_ALLOWED_OVER_HTTP_GET`, `PERSISTED_DOCUMENT_NOT_FOUND`, `PERSISTED_DOCUMENT_ID_REQUIRED`, `PERSISTED_DOCUMENT_EXTRACTION_FAILED` |
+| `unauthenticated` | `UNAUTHENTICATED`, `SUBSCRIPTION_AUTHORIZATION_CHANGED`; HTTP 401 with no GraphQL body |
+| `forbidden` | `FORBIDDEN`, `STEP_UP_REQUIRED`, `INTROSPECTION_DISABLED`; HTTP 403 with no GraphQL body |
 | `not-found`, `conflict`, `constraint-violation`, `cursor-invalid`, `page-limit-exceeded` | The graphql-orm code of the same name |
-| `limit-exceeded` | The router's `OPERATION_LIMIT_EXCEEDED`, `SUBSCRIPTION_LIMIT_EXCEEDED` |
-| `unavailable` | `SERVICE_UNAVAILABLE`; the router's `SUBGRAPH_UNAVAILABLE`, `SUBSCRIPTION_SCHEMA_RELOAD`; HTTP 429, 502, 503, 504 with no GraphQL body |
+| `limit-exceeded` | The router's `OPERATION_LIMIT_EXCEEDED`, `SUBSCRIPTION_LIMIT_EXCEEDED`, `REQUEST_TOO_LARGE` |
+| `unavailable` | `SERVICE_UNAVAILABLE`; the router's `SUBGRAPH_UNAVAILABLE`, `SUBSCRIPTION_SCHEMA_RELOAD`, `SUBSCRIPTION_REPLAY_RESET`; HTTP 429, 502, 503, 504 with no GraphQL body |
 | `internal` | `INTERNAL_ERROR`, whose cause graphql-orm masks; the router's `SUBGRAPH_FAILURE` |
-| `misconfigured` | `AUTHORIZATION_MISCONFIGURED` |
+| `misconfigured` | `AUTHORIZATION_MISCONFIGURED`, `INPUT_VALIDATION_REQUIRED`, `SUBSCRIPTION_ADMISSION_REQUIRED` |
 | `outcome-unknown` | `extensions.outcome: "unknown"`, whatever the code |
 | `network` | No response arrived: a failed connection or a passed deadline. `createHttpNetwork` marks these; a custom network uses `markNoResponse` |
 | `cancelled` | The caller's abort |
 | `unknown` | Any other code, no code, or an error that isn't GraphQL or HTTP. A `TypeError` isn't assumed to be a network failure |
 
-The codes are graphql-orm's `OrmErrorCode` (`crates/graphql-orm/src/graphql/errors.rs`, `graphql-orm-v0.95.0`) and the router's.
+The codes are graphql-orm's `OrmErrorCode` (`crates/graphql-orm/src/graphql/errors.rs`, through `graphql-orm-v0.261.0`) and
+graphql-orm-router's hooks (through router 0.23.0).
 Checked against a generated SQLite service on `graphql-orm-v0.94.0`, with no router: a stale `ExpectedVersion` is `CONFLICT`, a
 tampered keyset cursor `CURSOR_INVALID`, `limit: 0` on a keyset root `INVALID_INPUT`, a create naming a missing parent
 `CONSTRAINT_VIOLATION`, and a stopped service `network`. Validation errors from the service itself have no code, so they're
-`unknown`. An offset `Limit` above the maximum is clamped, not refused.
+`unknown`. An offset `Limit` above the maximum is clamped by default, or refused with `PAGE_LIMIT_EXCEEDED` when the service enables
+`refuse_oversized_page_limit` (or past the default `max_page_offset` of 10,000).
 
-Through router 0.8.1 (conformance, `graphql-orm-v0.94.0`) the codes arrive unchanged, but the router replaces each service error's
+Through router 0.8.1 and later (conformance) the codes arrive unchanged, but the router replaces each service error's
 message with "Unexpected error", so message text can't be matched through it at all. A selection the router rejects carries the
 validation rule's name as its code (`FieldsOnCorrectType` for an unknown field), which is `unknown`.
 
-A generated single-row update or delete of a missing row is not an error at all: it answers `Success: false` with
-`Error: "Entity not found"`, free text with no code ([graphql-orm#385](https://github.com/Dastari/graphql-orm/issues/385)), so
-`classifyError` has nothing to classify there. Check `Success` on the result.
+A generated single-row update or delete of a missing row is not a top-level GraphQL error: it answers `Success: false` (or
+camelCase `success: false`). From graphql-orm 0.171.0 (`#[graphql_entity(mutation_error_codes)]`, #385), the result object also
+carries a structured `ErrorCode` (`errorCode`) field. Pass the result object to `classifyMutationResult(result)` (typed by
+`MutationResultLike`): it returns `null` for nullish input or whenever `Success`/`success` isn't `false`, and otherwise classifies
+strictly by `ErrorCode`/`errorCode` without parsing `Error`/`error` text (giving `kind: "unknown"` when `ErrorCode` is absent or
+unknown). On older services without `mutation_error_codes`, check `Success` on the result directly.
 
 A refetch that fails keeps the rows it had: the query's status is `error`, `error` is set and `data` is the last good result,
 including every loaded page of a `@connection` list. The store is written only after every request of a refresh succeeds. The
@@ -1586,17 +1676,19 @@ Abort and identity disposal cancel traversal. This is a one-time read; watch a r
 ## Generated aggregates and counts (R15)
 
 Aliased count-only connections and multiple counts in one document use the same R3 list
-refresh path. Generated aggregates return arrays of `GraphqlAggregateResultRow`, with
+refresh path. Generated aggregates return arrays of aggregate result rows, with
 `Groups` and `Metrics` containing nullable `Field`, `Operator`, `Value` strings and a
 non-null `Kind` enum. Values stay exact strings; the generator preserves aliases and nullability.
-Read from graphql-orm tags 0.90.1 and 0.93.0: aggregate roots are opt-in (`aggregate = true`),
+Read from graphql-orm: aggregate roots are opt-in (`aggregate = true`),
 accept generated Where, GroupBy, Metrics and GroupLimit inputs, and read their declared entity.
-The compiler matches the aggregate's input object types to connection-root inputs and derives
-the entity from `Edges.Node`. Exactly one candidate is required, and only project-live types
-enter `OperationArtifact.lists`. Shared result type or operation naming alone cannot establish
-entity ownership. With no matching connection, missing filter inputs, or several candidate
-entities, SDL is insufficient: no aggregate stream coverage is claimed. Poll explicitly.
-Proposed server contract: publish aggregate source entity metadata in the served schema.
+When the entity opts into `aggregate_source = true` (graphql-orm 0.172.0, #372), the generated
+`<Entity>AggregateResultRow` exposes a `SourceEntity` (or `sourceEntity`) field typed as the entity,
+and the compiler reads its source entity directly from that field. On older schemas using the shared
+`GraphqlAggregateResultRow` type without `SourceEntity`, the compiler falls back to matching the
+aggregate's input object types to connection-root inputs and deriving the entity from `Edges.Node`,
+requiring a unique candidate. Only project-live types enter `OperationArtifact.lists`. Shared result
+type or operation naming alone cannot establish entity ownership: with no `SourceEntity` and no unique
+matching connection, no aggregate stream coverage is claimed, and the query must poll explicitly.
 
 ## Deleted records (R16)
 
@@ -1616,10 +1708,13 @@ connection references are replaced by the next read and collected normally. Tota
 come from the server, so they may lag until the reread. Without this setting legacy list
 shape remains unchanged. Components holding old references must still handle null.
 `DELETED` with `PROPAGATED` retains the parent and re-reads its roots (graphql-orm 0.93.0).
-On both server tags read (0.90.1 and 0.93.0), without a preimage grant direct deletes send
-nothing: lists correct on their next delivered event or poll. A stream alone cannot promise
-instant delete visibility. Pages have no shared snapshot. Deletes carry no retained version tombstone: a late
-response can restore a removed row, even when that response carries a record version,
+When the entity opts into `key_only_deletes` (graphql-orm 0.187.0, #666), the compiler selects
+`Id` (for single-key entities) or `Key { ... }` (for composite-key entities) on `<Type>Changed`, and
+a `DELETED` event with `Entity: null` identifies and removes the record from `Id`/`Key` without needing
+`can_read_deleted_preimage` (respecting `PROPAGATED` as above). Without `key_only_deletes` or a preimage
+grant, direct deletes send nothing: lists correct on their next delivered event or poll. A stream alone
+cannot promise instant delete visibility. Pages have no shared snapshot. Deletes carry no retained version
+tombstone: a late response can restore a removed row, even when that response carries a record version,
 because the deleted record no longer supplies a version to compare. Re-reading after
 reconnect remains necessary. Without a version, ordinary writes use last-arrival-wins.
 
@@ -1627,10 +1722,14 @@ reconnect remains necessary. Without a version, ordinary writes use last-arrival
 
 Lifetime is opt-in. Generator `lifetimes: { Widget: { field: "Expires", format: "unix-seconds" } }`
 selects that scalar in reads and carries the policy in artifacts. No field name implies expiry.
+When `clientMetadata` (`GraphqlClientMetadata` v1, graphql-orm#670) declares a `lifetime` (`field` +
+`encoding`) for an entity, the compiler populates its lifetime policy automatically; explicit `lifetimes`
+entries override metadata per type.
 `StoreOptions.lifetimes` accepts the same declaration for direct store writers. Regenerate to adopt;
 projects without a declaration keep their current behaviour. The available representations are
-`unix-seconds` (number or decimal text), `rfc3339` (explicit zone required), and `sqlite-utc`
-(an explicit service guarantee that SQLite's zone-less datetime text means UTC).
+`unix-seconds` (number or decimal text), `unix-milliseconds` (number or decimal text), `rfc3339`
+(explicit zone required), and `sqlite-utc` (an explicit service guarantee that SQLite's zone-less
+datetime text, with optional fractional seconds, means UTC).
 
 Expired records read as missing, with `Snapshot.lifetime` and `QueryState.lifetime` set to `expired`;
 watched holders re-read. A fragment whose own record has expired reads null, like a missing record. Unknown or absent time values remain visible with lifetime `unknown` and
@@ -1701,9 +1800,9 @@ lookup by key (`Ticket(Id:)`) fresh. When it answered null, or is a list, its ow
 is asked again once the period passes.
 
 **Streams don't keep a record fresh.** A record covered by an open stream that has sent nothing is not fresh: only what a stream
-delivers restarts an age. There is no subscribe acknowledgement (graphql-orm#341), so a quiet stream looks the same as one the
-server never admitted; graphql-orm-router before 0.9.0 can drop frames with no signal (graphql-orm#359); and a write made around
-the ORM sends no event. Counting coverage as freshness would make live delivery the only path to correct data for a covered type,
+delivers restarts an age. Without `changed_started` (graphql-orm 0.172.0, #341), a quiet stream looks the same as one the
+server never admitted; graphql-orm-router before 0.9.0 can drop frames with no signal (graphql-orm#359); and even with a
+started signal, a write made around the ORM sends no event. Counting coverage as freshness would make live delivery the only path to correct data for a covered type,
 which the client never allows. An event that says a record changed without carrying what its readers need makes the record stale
 at once, whatever its age: a keys-only event (after the server refused the full selection), a `DELETED` with change kind
 `PROPAGATED`, any event of a type whose stream leaves out fields some fragment reads (`rereadFragments`), and an event for a
@@ -1783,9 +1882,12 @@ so a snapshot stays on the device until the identity is loaded again or `clear()
 writes nothing doesn't refresh `savedAt`. `now` replaces `Date.now` for tests. Generator setting `persistence: true` exports `schemaHash`, a
 SHA-256 of printed schema SDL; a consumer can also supply its tracked R23 snapshot hash consistently.
 The application must supply `serverRelease` and change it on every deployment affecting the API.
-Neither SDL nor operation hashes can detect a release with unchanged schema. The client cannot
-detect a misreported release. Connections and their cursors are restored only under an exact
-release match; none cross a declared release. Storage remains local to the adapter and identity.
+Neither SDL nor operation hashes can detect a release with unchanged schema. From graphql-orm-router
+0.23.0 (graphql-orm#671), the server can emit an interpretation fingerprint (`graphql-orm-interpretation`
+HTTP header and `connection_ack.graphqlOrmInterpretation`); `createHttpNetwork` and `graphqlWsTransport`
+expose `onInterpretation(fingerprint)` so an application can observe changes and validate or refresh
+`serverRelease`. The client cannot detect a misreported release. Connections and their cursors are restored
+only under an exact release match; none cross a declared release. Storage remains local to the adapter and identity.
 
 Restored snapshots set `stale: true` in QueryState and Snapshot until network writes reach their
 records. Cache-first watched queries fetch on open; imperative queries bypass restored cache hits.
@@ -1844,8 +1946,12 @@ fragment VendorBadge on Vendor @live { Name }
 
 The compiler validates the declared foreign key and complete single target key, their scalar
 types, `Where.<key>.InList`, `Page.Limit` and `Edges.Node`. It selects the foreign key and
-removes the relation and unused child fragments from the parent request. The SDL does not
-attest the mapping; the directive author supplies it. Unsupported mappings fail the build
+removes the relation and unused child fragments from the parent request. Without `clientMetadata`,
+the SDL does not attest the mapping and the directive author supplies `foreignKey` and `key`.
+When `clientMetadata` (`GraphqlClientMetadata` v1, graphql-orm#672) provides relationship metadata
+for the parent field, the compiler validates it — failing the build for `not_batchable`, `no_exposed_key`,
+or `target_filterable: false` — and allows `@batch(root: "Vendors")` to omit `foreignKey` and `key`
+when `key_mapping` is a single-field batchable, filterable mapping. Unsupported mappings fail the build
 with the parent field and reason. Composite target keys, plural relations, relation arguments,
 conditional relation directives, operation variables in the related projection and nested
 batches are unsupported.
@@ -1866,8 +1972,8 @@ contain at most `limit` distinct keys (default and maximum 100), and explicitly 
 many rows. Use a lower limit for services configured below the default page maximum. The
 smallest declared limit for a shared root wins. No offset or cursor is guessed.
 
-Related records use normal identity and version ordering. Complete stored records are reused;
-lifetime expiry is still proposed under R17. Without a version, the last arrival wins. Related
+Related records use normal identity and version ordering. Complete stored records are reused, and
+configured lifetime expiry (R17) applies. Without a version, the last arrival wins. Related
 types get streams only when the project marks their fragments `@live`; otherwise use query
 polling or refetch. Parent foreign-key events queue the new target. Polling, refetch and reconnect
 invalidate batched dependencies and coalesce reads again. Router burst loss remains a server
@@ -2014,3 +2120,22 @@ This applies equally to explicit and opt-in default live generation, including o
 Migration for optional `Keys` schemas already setting zero: streams stop narrowing.
 The server performs a row-policy check per event per subscriber, including unheld rows.
 Remove `maxKeyedSubscriptions: 0` to keep narrowing. No regeneration is needed.
+
+## Pre-1.0 deprecation schedule
+
+While the package is pre-1.0, behaviour changes keep a migration setting so working applications can
+move one step at a time. Each compatibility shim below has a replacement path and a planned removal
+(or default change) milestone before 1.0:
+
+| Setting / shim | Current state | Replacement | Planned milestone |
+| --- | --- | --- | --- |
+| `conditionalDirectives: "legacy"` | Deprecated; warns on every build | Remove the setting (default `"evaluate"`), regenerate, treat conditional fields as optional, narrow conditional spreads with `hasFragment` | Remove in `0.2.0` (before `1.0.0`) |
+| `liveSelection: "as-written"` | Compatibility option; warns on every build about fields the default projection excludes | Remove the setting (default `"full"` with keys-only thin fallback), regenerate, and supply `clientMetadata` where available | Remove in `0.2.0` (before `1.0.0`) |
+| `identityFields: "always"` | Compatibility option | Remove the setting (default `"selected"`), regenerate, and explicitly select `Id`, `NodeId`, or `RecordVersion` where code reads them | Remove in `0.2.0` (before `1.0.0`) |
+| `partialResults: "legacy"` | Current default (`createClient`) | Opt into `partialResults: "preserve-errors"` and check `errorsAtPath` alongside retained partial data | Make `"preserve-errors"` the default in `0.2.0`; remove `"legacy"` before `1.0.0` |
+| `serverSnapshot: "legacy"` (`useQuery`) | Compatibility option | Render an idle placeholder during server shell rendering and remove the option | Remove in `0.2.0` (before `1.0.0`) |
+| `writeWithoutData: "refused"` (`createClient`) | Compatibility option | Remove the setting (default `"by-code"`), enable router `refusalOutcome: true` (router 0.17.0+), and handle `unconfirmed` writes with `reconcile` | Remove in `0.2.0` (before `1.0.0`) |
+| `live.burstRead` enabled by default | On by default (`{ events: 32, settleMs: 500, maxWaitMs: 10000 }`) for routers `< 0.9.0` that drop frames silently | Upgrade to graphql-orm-router `>= 0.9.0` (which signals `SUBSCRIPTION_CONTINUITY_LOST`); pass `live: { burstRead: false }` today to skip extra burst reads | Change default to `false` once routers `< 0.9.0` leave the support matrix (before `1.0.0`); keep opt-in config |
+
+Every removal will ship with changelog migration steps and a generator or runtime error naming the
+removed setting and its replacement.

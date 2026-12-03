@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto"
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { dirname } from "node:path"
 import {
   Kind,
   getNamedType,
@@ -17,11 +19,19 @@ import {
   type GraphQLSchema,
   type OperationDefinitionNode,
 } from "graphql"
-import type { Selection } from "../artifact.js"
-import { CompileError, compile, mayLeaveOut, type CompileOptions, type LiveAreaReport } from "./compile.js"
+import type { OperationArtifact, Selection } from "../artifact.js"
+import {
+  CompileError,
+  compile,
+  mayLeaveOut,
+  type CompileOptions,
+  type CompileResult,
+  type GraphqlClientMetadata,
+  type LiveAreaReport,
+} from "./compile.js"
 import { hasDefault, printSchemaStable } from "./print.js"
 
-export interface GenerateOptions extends CompileOptions {
+export interface GenerateOptions extends Omit<CompileOptions, "clientMetadata"> {
   /** Emit a schema fingerprint for opt-in persistence; schema changes then affect --check. */
   readonly persistence?: boolean
   /** TypeScript types for custom scalars, e.g. `{ DateTime: "string", JSON: "unknown" }`. */
@@ -29,11 +39,92 @@ export interface GenerateOptions extends CompileOptions {
   /** Module the generated file imports runtime types from. Default `graphql-orm-client`. */
   readonly importFrom?: string
   /**
+   * Optional `GraphqlClientMetadata` v1 document(s) or JSON file path(s).
+   * CLI config JSON accepts path(s) resolved relative to the config directory.
+   */
+  readonly clientMetadata?: GraphqlClientMetadata | string | readonly (GraphqlClientMetadata | string)[]
+  /**
+   * Optional output file path for the deterministic sorted `{ "<sha256>": "<operation text>" }`
+   * persisted documents manifest matching `graphql-orm-router`'s manifest format (`#669`).
+   */
+  readonly persistedManifest?: string
+  /**
    * Receives one line per `live: { default: [...] }` pattern saying what it covered, for example
    * `live.default "src/area/**": 3 files, 11 fragments: 4 newly live, 5 opted out, 1 keyless, 1 without a stream`.
    * Default `console.log`. Not called under any other live setting.
    */
   readonly onSummary?: (line: string) => void
+}
+
+/**
+ * Collect every wire operation from a `CompileResult` (operations, full + thin live subscriptions,
+ * refetch + refetchNodes operations, and batched relation operations) as a lexicographically sorted
+ * `{ "<64-hex-sha256>": "<exact operation text>" }` map matching `graphql-orm-router`.
+ */
+export function buildPersistedManifest(compiled: CompileResult): Readonly<Record<string, string>> {
+  const entries = new Map<string, string>()
+  const visitedSelections = new Set<Selection>()
+  const recordOp = (operation: OperationArtifact | undefined) => {
+    if (!operation) return
+    entries.set(operation.hash, operation.text)
+    walkSelections(operation.selections)
+    walkSelections(operation.normalization)
+  }
+  const walkSelections = (selections: readonly Selection[]) => {
+    for (const selection of selections) {
+      if (visitedSelections.has(selection)) continue
+      visitedSelections.add(selection)
+      if (selection.kind === "link") {
+        if (selection.batch) recordOp(selection.batch.operation)
+        walkSelections(selection.selections)
+      } else if (selection.kind === "inline") {
+        walkSelections(selection.selections)
+      }
+    }
+  }
+  for (const operation of Object.values(compiled.operations)) recordOp(operation)
+  for (const liveArtifact of Object.values(compiled.live)) {
+    recordOp(liveArtifact.operation)
+    recordOp(liveArtifact.thinOperation)
+  }
+  for (const fragment of Object.values(compiled.fragments)) {
+    walkSelections(fragment.selections)
+    recordOp(fragment.refetch)
+    recordOp(fragment.refetchNodes)
+  }
+  const sorted = [...entries.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  return Object.fromEntries(sorted)
+}
+
+/** Format a deterministic sorted persisted documents manifest JSON string with trailing newline. */
+export function formatPersistedManifest(compiled: CompileResult): string {
+  return JSON.stringify(buildPersistedManifest(compiled), null, 2) + "\n"
+}
+
+function loadClientMetadata(
+  input: GenerateOptions["clientMetadata"]
+): GraphqlClientMetadata | readonly GraphqlClientMetadata[] | undefined {
+  if (input === undefined) return undefined
+  const items = Array.isArray(input) ? input : [input]
+  const loaded: GraphqlClientMetadata[] = []
+  const problems: string[] = []
+  for (const item of items) {
+    if (typeof item === "string") {
+      if (!item.trim()) {
+        problems.push("clientMetadata path must be a non-empty string")
+        continue
+      }
+      try {
+        loaded.push(JSON.parse(readFileSync(item, "utf8")) as GraphqlClientMetadata)
+      } catch (error) {
+        problems.push(`clientMetadata (${item}): ${error instanceof Error ? error.message : String(error)}`)
+      }
+    } else {
+      loaded.push(item as GraphqlClientMetadata)
+    }
+  }
+  if (problems.length) throw new CompileError(problems)
+  return loaded
 }
 
 /** One line for a `live.default` pattern's report. */
@@ -66,12 +157,14 @@ type Member =
   | { kind: "link"; readonly type: GraphQLOutputType; readonly types: readonly string[]; parts: Part[]; batch?: boolean; optional: boolean }
 
 /**
- * Generate a TypeScript module from the documents in an application's `graphql(...)` calls.
- * Each source must hold exactly one operation or fragment. The module exports a typed artifact
- * per definition, the compiled live artifacts, and a `graphql()` function whose overloads map
- * each exact source to its artifact.
+ * Compile and build the generated TypeScript module and persisted documents manifest JSON without
+ * writing files to disk.
  */
-export function generate(schema: GraphQLSchema, sources: readonly string[], options: GenerateOptions = {}): string {
+export function generateArtifacts(
+  schema: GraphQLSchema,
+  sources: readonly string[],
+  options: GenerateOptions = {}
+): { readonly code: string; readonly manifest: string; readonly compiled: CompileResult } {
   const unique = [...new Set(sources)]
   const definitions = new Map<string, { kind: "fragment" | keyof typeof OPERATION_SUFFIX; name: string }>()
   const variableDefinitions = new Map<string, OperationDefinitionNode>()
@@ -94,7 +187,13 @@ export function generate(schema: GraphQLSchema, sources: readonly string[], opti
   }
   if (problems.length) throw new CompileError(problems)
 
-  const compiled = compile(schema, unique, { ...options, onWarning: options.onWarning ?? console.warn })
+  const clientMetadata = loadClientMetadata(options.clientMetadata)
+  const compileOptions: CompileOptions = {
+    ...options,
+    ...(clientMetadata !== undefined ? { clientMetadata } : { clientMetadata: undefined }),
+    onWarning: options.onWarning ?? console.warn,
+  }
+  const compiled = compile(schema, unique, compileOptions)
   for (const area of compiled.liveAreas ?? []) (options.onSummary ?? console.log)(formatLiveArea(area))
   const scalars = { ...BUILT_IN_SCALARS, ...options.scalars }
   const named = new Map<string, string>()
@@ -229,7 +328,7 @@ export function generate(schema: GraphQLSchema, sources: readonly string[], opti
   )
   const table = [...definitions].map(([source, definition]) => `  [${JSON.stringify(source)}]: ${typeNameOf(definition)},`)
   const importFrom = options.importFrom ?? "graphql-orm-client"
-  return [
+  const code = [
     "/* eslint-disable */",
     "// Generated by graphql-orm-client. Do not edit; run the generator again.",
     `import type { FragmentArtifact, FragmentRefs, LiveArtifact, OperationArtifact, RelationState } from ${JSON.stringify(importFrom)}`,
@@ -259,4 +358,26 @@ export function generate(schema: GraphQLSchema, sources: readonly string[], opti
     `}`,
     "",
   ].join("\n")
+  return { code, manifest: formatPersistedManifest(compiled), compiled }
+}
+
+/**
+ * Generate a TypeScript module from the documents in an application's `graphql(...)` calls.
+ * Each source must hold exactly one operation or fragment. The module exports a typed artifact
+ * per definition, the compiled live artifacts, and a `graphql()` function whose overloads map
+ * each exact source to its artifact.
+ *
+ * When `options.persistedManifest` is set, also writes the sorted persisted documents manifest
+ * JSON file to that path.
+ */
+export function generate(schema: GraphQLSchema, sources: readonly string[], options: GenerateOptions = {}): string {
+  const { code, manifest } = generateArtifacts(schema, sources, options)
+  if (options.persistedManifest !== undefined) {
+    if (typeof options.persistedManifest !== "string" || !options.persistedManifest.trim()) {
+      throw new CompileError(["persistedManifest must be a non-empty file path"])
+    }
+    mkdirSync(dirname(options.persistedManifest), { recursive: true })
+    writeFileSync(options.persistedManifest, manifest)
+  }
+  return code
 }

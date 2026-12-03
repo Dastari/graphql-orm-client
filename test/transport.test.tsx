@@ -5,16 +5,16 @@ import { describe, expect, it } from "vitest"
 import { createClient, type OperationRequest } from "../src/client.js"
 import { encodeNodeId } from "../src/node-id.js"
 import { ClientProvider, useFragment, useMutation } from "../src/react/index.js"
-import { HttpError, createHttpNetwork, graphqlWsSubscribe, type GraphQLWsClientLike } from "../src/transport.js"
+import { HttpError, createHttpNetwork, graphqlWsSubscribe, graphqlWsTransport, type GraphQLWsClientLike } from "../src/transport.js"
 import { widget, frags, mockNetwork, ops } from "./fixtures.js"
 
 const request: OperationRequest = { kind: "query", name: "WidgetPage", text: "query WidgetPage { x }", hash: "h", variables: { Id: "d1" } }
 
-function fakeFetch(status: number, body: string) {
+function fakeFetch(status: number, body: string, headers: Record<string, string> = {}) {
   const calls: { url: string; init: RequestInit }[] = []
   const fetch = async (url: string | URL | Request, init?: RequestInit) => {
     calls.push({ url: String(url), init: init! })
-    return new Response(body, { status, headers: { "content-type": "application/graphql-response+json" } })
+    return new Response(body, { status, headers: { "content-type": "application/graphql-response+json", ...headers } })
   }
   return { fetch: fetch as typeof globalThis.fetch, calls }
 }
@@ -50,13 +50,55 @@ describe("createHttpNetwork", () => {
     )
     await expect(createHttpNetwork({ url: "/g", fetch: fakeFetch(403, "{}").fetch }).execute(request, {})).rejects.toBeInstanceOf(HttpError)
   })
+
+  it("sends persisted documentId or APQ payloads without query text", async () => {
+    const doc = fakeFetch(200, JSON.stringify({ data: { x: 1 } }))
+    await createHttpNetwork({ url: "/graphql", fetch: doc.fetch, persisted: "documentId" }).execute(request, {})
+    expect(JSON.parse(String(doc.calls[0]!.init.body))).toEqual({
+      operationName: "WidgetPage",
+      documentId: "h",
+      variables: { Id: "d1" },
+    })
+    expect("query" in JSON.parse(String(doc.calls[0]!.init.body))).toBe(false)
+
+    const apq = fakeFetch(200, JSON.stringify({ data: { x: 1 } }))
+    await createHttpNetwork({ url: "/graphql", fetch: apq.fetch, persisted: "apq" }).execute(request, {})
+    expect(JSON.parse(String(apq.calls[0]!.init.body))).toEqual({
+      operationName: "WidgetPage",
+      variables: { Id: "d1" },
+      extensions: { persistedQuery: { version: 1, sha256Hash: "h" } },
+    })
+    expect("query" in JSON.parse(String(apq.calls[0]!.init.body))).toBe(false)
+  })
+
+  it("reports non-empty graphql-orm-interpretation response headers", async () => {
+    const seen: string[] = []
+    await createHttpNetwork({
+      url: "/graphql",
+      fetch: fakeFetch(200, JSON.stringify({ data: { x: 1 } }), { "graphql-orm-interpretation": "fp-1" }).fetch,
+      onInterpretation: (fp) => seen.push(fp),
+    }).execute(request, {})
+    await createHttpNetwork({
+      url: "/graphql",
+      fetch: fakeFetch(200, JSON.stringify({ data: { x: 1 } }), { "graphql-orm-interpretation": "" }).fetch,
+      onInterpretation: (fp) => seen.push(fp),
+    }).execute(request, {})
+    await createHttpNetwork({
+      url: "/graphql",
+      fetch: fakeFetch(200, JSON.stringify({ data: { x: 1 } })).fetch,
+      onInterpretation: (fp) => seen.push(fp),
+    }).execute(request, {})
+    expect(seen).toEqual(["fp-1"])
+  })
 })
 
 describe("graphqlWsSubscribe", () => {
   it("accepts a graphql-ws client and forwards its events", () => {
     // Type check: a real graphql-ws Client satisfies GraphQLWsClientLike.
     const adapt = (ws: GraphQLWsClient) => graphqlWsSubscribe(ws)
+    const adaptTransport = (ws: GraphQLWsClient) => graphqlWsTransport(ws, { persisted: "documentId", onInterpretation: () => {} })
     expect(adapt).toBeTypeOf("function")
+    expect(adaptTransport).toBeTypeOf("function")
     let disposed = false
     const received: unknown[] = []
     let sent: unknown
@@ -80,6 +122,46 @@ describe("graphqlWsSubscribe", () => {
     dispose()
     expect(disposed).toBe(true)
   })
+
+  it("sends persisted documentId and APQ payloads over WebSocket and reports connection_ack interpretation", () => {
+    const payloads: unknown[] = []
+    const handlers = new Map<string, ((...args: any[]) => void)[]>()
+    const ws: GraphQLWsClientLike = {
+      subscribe(payload) {
+        payloads.push(payload)
+        return () => {}
+      },
+      on(event, listener) {
+        handlers.set(event, [...(handlers.get(event) ?? []), listener])
+        return () => {}
+      },
+    }
+    const emit = (event: string, ...args: unknown[]) => handlers.get(event)?.forEach((h) => h(...args))
+    const sink = { next() {}, error() {}, complete() {} }
+
+    const docSub = graphqlWsSubscribe(ws, { persisted: "documentId" })
+    docSub({ ...request, kind: "subscription" }, sink)
+    expect(payloads[0]).toEqual({ operationName: "WidgetPage", query: "", documentId: "h", variables: { Id: "d1" } })
+
+    const seen: string[] = []
+    const transport = graphqlWsTransport(ws, { persisted: "apq", onInterpretation: (fp) => seen.push(fp) })
+    transport.subscribe({ ...request, kind: "subscription" }, sink)
+    expect(payloads[1]).toEqual({
+      operationName: "WidgetPage",
+      query: "",
+      variables: { Id: "d1" },
+      extensions: { persistedQuery: { version: 1, sha256Hash: "h" } },
+    })
+
+    emit("connected", {}, { graphqlOrmInterpretation: "ws-fp-1" }, false)
+    emit("connected", {}, { graphqlOrmInterpretation: "" }, true)
+    emit("connected", {}, { graphqlOrmInterpretation: 123 }, true)
+    emit("connected", {}, null, true)
+    emit("connected", {}, undefined, true)
+    emit("connected", {}, "not-an-object", true)
+    emit("connected", {}, { graphqlOrmInterpretation: "ws-fp-2" }, true)
+    expect(seen).toEqual(["ws-fp-1", "ws-fp-2"])
+  })
 })
 
 describe("useMutation", () => {
@@ -90,7 +172,7 @@ describe("useMutation", () => {
       if (fail) throw new Error("offline")
       return { data: { UpdateWidget: { __typename: "WidgetResult", Success: true, Entity: widget("d1", { Name: variables.Name }) } } }
     })
-    const client = createClient({ network })
+    const client = createClient({ network, missingFields: "off" })
     const { snapshot } = await client.execute<{ Widget: object }>(ops.WidgetPage, { Id: "d1" })
     const ref = snapshot.data.Widget
     function Rename() {

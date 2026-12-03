@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createClient, readFragment } from "../src/client.js"
 import { widget, catalog, frags, mockNetwork, ops } from "./fixtures.js"
+
+beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}) })
+afterEach(() => { vi.restoreAllMocks() })
 
 type Scroll = { Widgets: { Edges: { Node: object }[]; PageInfo: { TotalCount: number | null } } }
 

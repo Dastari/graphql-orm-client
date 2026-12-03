@@ -49,6 +49,7 @@ const nodeId = encodeNodeId("Widget", ["d1"])
 
 const row = (overrides: Record<string, unknown> = {}) => ({
   __typename: "Widget",
+  NodeId: nodeId,
   Id: "d1",
   Name: "alpha",
   Sku: "alpha.local",

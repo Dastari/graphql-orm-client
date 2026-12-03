@@ -65,7 +65,7 @@ describe("R3 list streams", () => {
   })
 
   it("a list of a type the project hasn't made live opens no stream", () => {
-    const result = compile(schema, [sources[2]!, `fragment Plain on Widget { Name }`, `query Plain { Rows { ...Plain } }`])
+    const result = compile(schema, [sources[2]!, `fragment Plain on Widget { Name }`, `query Plain { Rows { ...Plain } }`], { onWarning: () => {} })
     expect(result.operations.Count!.lists).toEqual([])
     expect(result.operations.Plain!.lists).toEqual([])
     expect(result.live).toEqual({})

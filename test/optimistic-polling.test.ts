@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createClient, readFragment } from "../src/client.js"
 import { compiled, widget, catalog, frags, mockNetwork, mockSubscriptions, ops } from "./fixtures.js"
+
+beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}) })
+afterEach(() => { vi.restoreAllMocks() })
 
 type CatalogData = { Widgets: { Edges: { Node: object }[] } }
 const rowName = (data: CatalogData | undefined, index = 0) =>

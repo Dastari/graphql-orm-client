@@ -585,7 +585,7 @@ describe("installFreshness with conditional selections and fragment arguments", 
     `fragment TicketById on Query @argumentDefinitions(id: {type: "ID!"}) { Ticket(Id: $id) { Title } }`,
     `query RootFragment { ...TicketById @arguments(id: "missing") }`,
     `query MaybeTicket($Id: ID!, $WithTicket: Boolean!) { Ticket(Id: $Id) @include(if: $WithTicket) { Title } Person(Id: "p") { Name } }`,
-  ]).operations
+  ], { onWarning: () => {} }).operations
   function setupExtra() {
     const clock = createTestClock()
     const network = createMockNetwork({

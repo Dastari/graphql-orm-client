@@ -9,7 +9,7 @@ it.each(["query", "mutation"])("sensitive %s never stores values, versions or fr
   const document = kind === "query"
     ? "query Secret @sensitive { Ticket(Id: \"t1\") { ...Row } }"
     : "mutation Secret @sensitive { IssueToken(Id: \"t1\") { Secret Ticket { ...Row } } }"
-  const { operations } = compile(extendSchema(schema, parse("extend type Query { Ticket(Id: String!): Ticket }")), [document, "fragment Row on Ticket { Title RecordVersion }"])
+  const { operations } = compile(extendSchema(schema, parse("extend type Query { Ticket(Id: String!): Ticket }")), [document, "fragment Row on Ticket { Title RecordVersion }"], { onWarning: () => {} })
   const marker = "sensitive-marker-never-store"
   const { network } = mockNetwork(() => ({ data: kind === "query"
     ? { Ticket: ticket("t1", { Title: marker, RecordVersion: 99 }) }
@@ -42,7 +42,7 @@ it("generation expands sensitive fragment fields and records the policy", () => 
   const source = generate(schema, [
     'query Q @sensitive { Widget(Id: "w1") { ...Row } }',
     'fragment Row on Widget { Name }',
-  ])
+  ], { onWarning: () => {} })
   const type = source.split('export type QQuery = ')[1]!.split('\n')[0]!
   expect(type).toContain('readonly Name: string')
   expect(type).not.toContain('FragmentRefs')

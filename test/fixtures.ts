@@ -146,6 +146,7 @@ export const compiled = compile(schema, documents, {
   liveSelection: "as-written",
   keys: { Slot: ["Site", "Name"], PageInfo: null },
   versions: { Widget: "RowVersion" },
+  onWarning: () => {},
 })
 
 // These shared fixtures exercise legacy artifact compatibility; R3 tests compile fresh artifacts.

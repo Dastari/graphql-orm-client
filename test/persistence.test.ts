@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { readFileSync } from "node:fs"
 import { createClient } from "../src/client.js"
 import { persistClient, PERSISTENCE_PACKAGE_VERSION, type PersistenceAdapter } from "../src/persistence/index.js"
@@ -15,7 +15,8 @@ async function seed(a:PersistenceAdapter) {
  const c=client();const p=persistClient(c,{...options,adapter:a});await p.ready
  await c.execute(ops.WidgetPage!,{Id:"w"});await p.flush();return {c,p}
 }
-afterEach(()=>vi.useRealTimers())
+beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}) })
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
 it("envelope package version matches the package",()=>expect(PERSISTENCE_PACKAGE_VERSION).toBe(JSON.parse(readFileSync('package.json','utf8')).version))
 it("requires an identity and scopes storage by identity",async()=>{
  const a=adapter(), c=client();await persistClient(c,{...options,identityKey:undefined,adapter:a}).ready

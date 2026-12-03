@@ -1,6 +1,114 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.14 (2026-12-03)
+
+Install from the GitHub release archive:
+`pnpm add https://github.com/Dastari/graphql-orm-client/releases/download/v0.1.0-alpha.14/graphql-orm-client-0.1.0-alpha.14.tgz`.
+
+This is the final feature alpha before stabilizing for `0.1.0-beta.1`. Most additions are opt-in and require no migration; regenerate (`graphql-orm-client generate`) to pick up conditional selections, duplicate-link merging, graphql 17 list-printing parity, and new `graphql-orm` 0.171–0.261 stream fields where the schema exposes them. In short:
+
+- **Build & CLI:** `documents` entries that use globs or don't exist at all now fail instead of writing an empty module (`#108`). `@skip` and `@include` now evaluate by default (`conditionalDirectives: "reject"` restores the build error; `"legacy"` is deprecated and warns).
+- **Types:** `ClassifiedError` gains `readonly reason: string | null` (test doubles constructing `ClassifiedError` literals directly need `reason: null`).
+- **Tests:** `createTestClock().store` now carries `now` (`store: { ...clock.store, now: Date.now }` restores wall-clock expiry).
+- **Deprecations:** See the [pre-1.0 deprecation schedule](docs/design.md#pre-10-deprecation-schedule) for legacy shims planned for removal in `0.1.0-beta.x`.
+
+### Added: persisted documents manifest and persisted wire modes
+
+`persistedManifest` in `graphql-orm-client.config.json` (or `GenerateOptions.persistedManifest`) emits a deterministic,
+lexicographically sorted `{ "<64-hex-sha256>": "<exact operation text>" }` JSON file matching `graphql-orm-router`'s
+persisted documents manifest format (graphql-orm#669, #676). It covers every wire operation the application can send:
+queries, mutations, plain subscriptions, full and thin live subscriptions, `@refetchable` `node` and `nodes` queries,
+and `@batch` relation queries. `graphql-orm-client generate --check` checks both the generated module and the manifest.
+`buildPersistedManifest`, `formatPersistedManifest`, and `generateArtifacts` are exported from `graphql-orm-client/compiler`.
+
+At run time, `createHttpNetwork`, `graphqlWsSubscribe`, and `graphqlWsTransport` accept `persisted: "documentId" | "apq"`
+(`PersistedDocumentMode`): `"documentId"` sends `{ documentId: request.hash }` instead of `query`, and `"apq"` sends
+`{ extensions: { persistedQuery: { version: 1, sha256Hash: request.hash } } }` (over `graphql-ws`, payloads include `query: ""`
+for `graphql-ws` validation, which `graphql-orm-router` treats as absent). Omit `persisted` to keep sending full
+operation text. No migration needed.
+
+### Added: `clientMetadata` (`GraphqlClientMetadata` v1) support
+
+`CompileOptions.clientMetadata`, `GenerateOptions.clientMetadata`, and `clientMetadata` in `graphql-orm-client.config.json`
+(a JSON path or array of paths, watched by `generate --watch`) consume graphql-orm's build-time `GraphqlClientMetadata` v1
+output (`schema_roots!(client_metadata: true)`, graphql-orm#340, #670, #672):
+
+- `changed_stream`: uses `root_field` when `liveField` is not set, and restricts full live stream projections to
+  `carried_fields` at build time so excluded fields trigger holder re-reads directly instead of hitting a runtime
+  full→thin refusal.
+- `lifetime`: populates default per-type `lifetimes` policies (`rfc3339_utc`, `unix_seconds`, `unix_milliseconds`,
+  `sqlite_utc_text`); explicit `lifetimes` entries override metadata per type.
+- `relationships`: validates `@batch` fields against `key_mapping` (failing the build on `not_batchable`, `no_exposed_key`,
+  or `target_filterable: false`) and lets `@batch(root: "...")` omit `foreignKey` and `key` when the relationship has a
+  single-field batchable, filterable mapping.
+
+Nothing changes when `clientMetadata` is omitted.
+
+### Added: live stream alignment with graphql-orm 0.171–0.261
+
+- **`changed_started` (graphql-orm 0.172.0, #341):** when `<Type>Changed` exposes an optional `Boolean` `Started`/`started`
+  argument and field, the compiler passes `Started: true` and selects `Started` (`LiveArtifact.startedField`). Receiving
+  `{ Started: true }` moves `liveHealth()` immediately from `unconfirmed` to `live` without incrementing burst counters.
+  `doctor` automatically adds `Started: true` / `Started` when the served schema supports it, confirming quiet streams
+  immediately as `admitted`.
+- **`SUBSCRIPTION_SELECTION_UNSUPPORTED` (graphql-orm 0.171.0, #342):** triggers full→thin stream fallback alongside
+  `INVALID_INPUT`, maps to `selection-refused` in `liveHealth()`, and is probed for thin fallback and reported distinctly
+  by `doctor`.
+- **`key_only_deletes` (graphql-orm 0.187.0, #666):** when `<Type>Changed` carries `Id` (single-key) or `Key` (composite-key),
+  the compiler selects it (`LiveArtifact.idField` / `keyField`) and `DELETED` events with `Entity: null` remove the record
+  (or re-read holders on `ChangeKind: PROPAGATED`) without requiring `can_read_deleted_preimage`.
+- **`changed_replay` (graphql-orm 0.221.0, #668):** when `<Type>Changed` exposes an optional `String` `After`/`after`
+  argument and `Cursor`/`cursor` field (`LiveArtifact.afterArg` / `cursorField`) alongside `changed_started`, `LiveManager`
+  tracks the latest cursor per active stream, resumes with `After` on reconnect/restart (skipping full refetch for types
+  whose active streams all resumed), and on `SUBSCRIPTION_REPLAY_RESET` clears the stored cursor, restarts without `After`,
+  and refetches affected holders.
+- **`aggregate_source` (graphql-orm 0.172.0, #372):** the compiler reads `<Entity>AggregateResultRow.SourceEntity`
+  (`sourceEntity`) directly to link generated aggregates to their live entity stream, keeping the unique input/connection
+  fallback for older schemas.
+
+Regenerate to pick up the new stream fields on schemas that expose them; existing generated modules continue to work.
+
+### Added: `classifyMutationResult`, `ClassifiedError.reason`, `extensions.outcome: "committed"`, and 13 upstream error codes
+
+- **`classifyMutationResult(result)`** (and `MutationResultLike`, exported from the main entry) classifies generated
+  mutation result objects (`#[graphql_entity(mutation_error_codes)]`, graphql-orm 0.171.0, #385): returns `null` unless
+  `Success`/`success` is `false`, then classifies strictly by `ErrorCode`/`errorCode` without parsing `Error`/`error` text.
+- **`ClassifiedError.reason`:** exposes `extensions.reason` (such as `AUTHORIZED_PAGE_CURSOR_EXPIRED`), or `null`.
+  Migration: any test double or consumer helper constructing a `ClassifiedError` literal directly now needs `reason: null`.
+- **13 new upstream error codes** mapped in `classifyError` / `classifyErrors`: `SUBSCRIPTION_SELECTION_UNSUPPORTED`,
+  `SUBSCRIPTIONS_NOT_SUPPORTED`, `MUTATION_NOT_ALLOWED_OVER_HTTP_GET`, `PERSISTED_DOCUMENT_NOT_FOUND`,
+  `PERSISTED_DOCUMENT_ID_REQUIRED`, `PERSISTED_DOCUMENT_EXTRACTION_FAILED` (`invalid-input`);
+  `SUBSCRIPTION_AUTHORIZATION_CHANGED` (`unauthenticated`); `STEP_UP_REQUIRED`, `INTROSPECTION_DISABLED` (`forbidden`);
+  `REQUEST_TOO_LARGE` (`limit-exceeded`); `SUBSCRIPTION_REPLAY_RESET` (`unavailable`); `INPUT_VALIDATION_REQUIRED`,
+  `SUBSCRIPTION_ADMISSION_REQUIRED` (`misconfigured`).
+- **Write outcomes (`mutateOutcome` / `commitOutcome`):** `extensions.outcome: "committed"` now maps to `"confirmed"`
+  (alongside `"refused"` and `"failed"`, graphql-orm#371 / router#764), camelCase `success: true` is accepted alongside
+  `Success: true`, and `PRE_EXECUTION_CODES` adds `INTROSPECTION_DISABLED`, `SUBSCRIPTIONS_NOT_SUPPORTED`,
+  `MUTATION_NOT_ALLOWED_OVER_HTTP_GET`, `REQUEST_TOO_LARGE`, `SUBSCRIPTION_ADMISSION_REQUIRED`, and
+  `INPUT_VALIDATION_REQUIRED`. Note: on graphql-orm-router 0.20.0+, keep `maskSubgraphErrors` at its default `"all"` if
+  relying on subgraph `extensions.outcome` (other modes strip it).
+
+### Added: `onInterpretation` callback for server interpretation fingerprints
+
+`createHttpNetwork({ ..., onInterpretation })` calls `onInterpretation(fingerprint)` on any HTTP response with a non-empty
+`graphql-orm-interpretation` header, and `graphqlWsTransport(ws, { onInterpretation })` calls it on `connected` when
+`connection_ack`'s payload carries a non-empty string `graphqlOrmInterpretation` (graphql-orm#671). No migration needed.
+
+### Added: `unix-milliseconds` lifetime format and fractional seconds in `sqlite-utc`
+
+`LifetimePolicy.format` now supports `"unix-milliseconds"` (number or decimal text) in addition to `"unix-seconds"`,
+`"rfc3339"`, and `"sqlite-utc"`, and `"sqlite-utc"` accepts optional fractional seconds (graphql-orm#670). No migration needed.
+
+### Changed: source maps, inspector hardening, conformance matrix, and pre-1.0 deprecation schedule
+
+- Published `dist/` builds now emit `.js.map` source maps with inline TypeScript sources (`inlineSources: true`) for debugging.
+- Hardened `graphql-orm-client/inspector` internal boundary detachment when multiple wrappers or disposal occur.
+- Real-router conformance (`pnpm conformance`) now runs `graphql-orm-v0.261.0` (router `0.23.0`) in the matrix and adds
+  real-router coverage for batched `nodes` refetch (`R42`), `4401` WebSocket auth close recovery (`#73`), and
+  `CURSOR_INVALID` keyset restart (`R41`).
+- Documented the [pre-1.0 deprecation schedule](docs/design.md#pre-10-deprecation-schedule) for legacy compatibility shims
+  (`conditionalDirectives: "legacy"`, `liveSelection: "as-written"`, `identityFields: "always"`, `partialResults: "legacy"`,
+  `serverSnapshot: "legacy"`, `writeWithoutData: "refused"`, and the `live.burstRead` default).
 
 ### Fixed: a `documents` entry that doesn't exist was skipped without a word
 

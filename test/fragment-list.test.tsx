@@ -16,6 +16,7 @@ const work = { reads: [] as string[], subscribed: [] as string[], disposed: [] a
 const isRow = (selector: Selector) => selector.selections === frags.WidgetRow!.selections
 beforeEach(() => {
   reset()
+  vi.spyOn(console, "warn").mockImplementation(() => {})
   const lookup = Store.prototype.lookup
   const subscribe = Store.prototype.subscribe
   vi.spyOn(Store.prototype, "lookup").mockImplementation(function (this: Store, selector) {
