@@ -129,7 +129,7 @@ function reasonOfEnd(end: LiveEnd | null): LiveReason | null {
     case "reload":
       return "schema-reload"
     case "refused":
-      return end.code === "INVALID_INPUT" ? "selection-refused" : "refused"
+      return end.code === "INVALID_INPUT" || end.code === "SUBSCRIPTION_SELECTION_UNSUPPORTED" ? "selection-refused" : "refused"
     case "transport":
     case "unavailable":
       return "socket-down"
