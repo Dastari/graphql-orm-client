@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added: `@follows` type-signal follow mode for key-less and derived queries
+
+Queries over key-less view objects, custom count/summary resolvers, or derived projections can now declare `@follows(types: ["Ticket", "Vendor"])` — or bare `@follows` to automatically derive every reachable object type (including through key-less objects, count-only connections, and generated aggregates) that has a usable `Changed` stream ([#121](https://github.com/Dastari/graphql-orm-client/issues/121)):
+
+- Shares one un-narrowed `<Type>Changed` stream per type across `@follows` queries and `@live` record/list holders, reusing the existing `LiveArtifact` when `@live` fragments exist and generating a minimal signal-only `LiveArtifact` (key fields, or `__typename` for a keyless type with a usable stream) when none do.
+- Coalesces re-reads through `live.minRereadMs`, participates in `liveHealth()`, `changed_started`, `changed_replay`, `persistedManifest`, `doctor`, and `inspect()`, and falls back to polling under `live.listStreams: false` or required-key streams.
+- Enforces `strict.liveWithoutStream` on streamless followed types unless `@poll(reason: "...")` is declared, and rejects `@sensitive @follows`.
+
+No migration needed; queries without `@follows` compile to identical artifacts and hashes.
+
 ## 0.1.0-alpha.14 (2026-12-03)
 
 Install from the GitHub release archive:

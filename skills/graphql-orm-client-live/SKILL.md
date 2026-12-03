@@ -33,8 +33,13 @@ same order and with loaded pages kept. A count or generated aggregate of a live 
 - **Records:** an event writes what it carries, and the queries holding the record re-read what a stream can't carry, which also catches a
   changed relation link. Order is by record version. Without a version the last write to arrive wins: for a row rewritten while users watch
   it, ask the backend for a managed version (`#[graphql_orm(version = "managed")]`). The client then needs no configuration.
-- **Lists:** a list of a live type opens one stream for the type before its first read, even when empty. It needs a regenerated module, and it
-  costs the server a row-policy check per event per subscriber. `live.listStreams: false` makes lists poll instead.
+- **Lists and `@follows`:** a list of a live type opens one stream for the type before its first read, even when empty. For queries over
+  key-less view objects, custom count/summary resolvers, or derived views that have no `@live` fragments, mark the query
+  `@follows(types: ["Ticket", "Vendor"])` (or `@follows` to derive every streamable object type reached by its selection). It shares the
+  same single un-narrowed stream per type with `@live` queries, generates a minimal signal-only stream if no `@live` fragments exist for
+  that type, and uses `minRereadMs` coalescing, `useLiveHealth()`, `doctor` and `inspect()`. It needs a regenerated module, and an
+  un-narrowed stream costs the server a row-policy check per event per subscriber. `live.listStreams: false` makes lists and `@follows`
+  queries poll instead.
   - `@paged` keeps its page. `@connection` reads what's loaded, `live.maxRereadRows` (100) rows per request: offset in one request, keyset
     in up to `live.maxRereadPages` (10). Set `maxRereadRows` to the service's maximum page size. Past the bound it keeps the loaded tail
     and sets `QueryState.listRefreshTruncated`: show that on screen, because those rows may be stale.

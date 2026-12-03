@@ -53,10 +53,11 @@ export function compileLive(
   fragments: Readonly<Record<string, FragmentArtifact>>,
   fragmentNodes: ReadonlyMap<string, FragmentDefinitionNode>,
   options: CompileOptions,
-  compileNested: NestedCompiler
+  compileNested: NestedCompiler,
+  followedTypes: ReadonlySet<string> = new Set()
 ): { live: Record<string, LiveArtifact>; liveUnavailable: string[] } {
   if (options.liveSelection === "as-written" && options.onWarning) {
-    compileLive(schema, fragments, fragmentNodes, { ...options, liveSelection: "full" }, compileNested)
+    compileLive(schema, fragments, fragmentNodes, { ...options, liveSelection: "full" }, compileNested, followedTypes)
   }
   const byType = new Map<string, string[]>()
   const liveUnavailable: string[] = []
@@ -69,15 +70,20 @@ export function compileLive(
     }
     byType.set(type.name, [...(byType.get(type.name) ?? []), fragment.name])
   }
+  for (const typename of followedTypes) {
+    if (!byType.has(typename)) byType.set(typename, [])
+  }
   const meta = clientMetadataIndex(options.clientMetadata)
   const live: Record<string, LiveArtifact> = {}
   for (const [typename, names] of [...byType].sort(([a], [b]) => (a < b ? -1 : 1))) {
     const stream = changedStreamOf(schema, typename, options)
     const keyFields = keyFieldsOf(schema, typename, options)
-    if (!stream || !keyFields) {
+    const signalOnly = names.length === 0
+    if (!stream || (!keyFields && !signalOnly)) {
       liveUnavailable.push(typename)
       continue
     }
+    const effectiveKeys = keyFields ?? []
     const { fieldName, entity, action, changeKind, idField, keyField, started, replay, arg, mode } = stream
     if (options.liveSelection === "as-written") {
       const withArguments = names.filter((name) => declaredArguments(fragmentNodes.get(name)!))
@@ -105,32 +111,41 @@ export function compileLive(
     }
     const variables = varDecls.length ? `(${varDecls.join(", ")})` : ""
     const argumentUse = argUses.length ? `(${argUses.join(", ")})` : ""
-    const selectedIdField = keyFields.length === 1 && idField ? idField.name : undefined
-    const selectedKeyField = !selectedIdField && keyField && keyFields.every((k) => k in (getNamedType(keyField.type) as GraphQLObjectType).getFields())
+    const selectedIdField = effectiveKeys.length === 1 && idField ? idField.name : undefined
+    const selectedKeyField = !selectedIdField && effectiveKeys.length > 0 && keyField && effectiveKeys.every((k) => k in (getNamedType(keyField.type) as GraphQLObjectType).getFields())
       ? keyField.name
       : undefined
     const eventFieldParts = [action.name]
     if (changeKind) eventFieldParts.push(changeKind.name)
     if (selectedIdField) eventFieldParts.push(selectedIdField)
-    else if (selectedKeyField) eventFieldParts.push(`${selectedKeyField} { ${keyFields.join(" ")} }`)
+    else if (selectedKeyField) eventFieldParts.push(`${selectedKeyField} { ${effectiveKeys.join(" ")} }`)
     if (started) eventFieldParts.push(started.field.name)
     if (replay) eventFieldParts.push(replay.field.name)
     const eventFields = eventFieldParts.join(" ")
     const spreads = [...names].sort().map((name) => `...${name}`).join(" ")
-    const text = `subscription ${operationName}${variables} { ${fieldName}${argumentUse} { ${eventFields} ${entity.name} { ${spreads} } } }`
-    const document: DocumentNode = {
-      kind: Kind.DOCUMENT,
-      definitions: [...parse(text).definitions, ...fragmentNodes.values()],
-    }
     let operation: OperationArtifact
     let thinOperation: OperationArtifact | undefined
     const rereadFragments: string[] = []
-    if (options.liveSelection === "as-written") {
+    const build = (fields: readonly string[]) => {
+      const source = `subscription ${operationName}${variables} { ${fieldName}${argumentUse} { ${eventFields} ${entity.name} { ${fields.join(" ")} } } }`
+      return compileNested(schema, [source], { ...options, streamProjection: true } as ProjectionOptions).operations[operationName]!
+    }
+    if (signalOnly) {
+      const allowedList = meta.get(typename)?.changed_stream?.carried_fields
+      const allowed = allowedList ? new Set(allowedList) : undefined
+      const signalFields = allowed ? effectiveKeys.filter((k) => allowed.has(k)) : effectiveKeys
+      operation = build(signalFields.length ? signalFields : ["__typename"])
+    } else if (options.liveSelection === "as-written") {
+      const text = `subscription ${operationName}${variables} { ${fieldName}${argumentUse} { ${eventFields} ${entity.name} { ${spreads} } } }`
+      const document: DocumentNode = {
+        kind: Kind.DOCUMENT,
+        definitions: [...parse(text).definitions, ...fragmentNodes.values()],
+      }
       operation = compileNested(schema, [document], options).operations[operationName]!
     } else {
       const allowedList = meta.get(typename)?.changed_stream?.carried_fields
       const allowed = allowedList ? new Set(allowedList) : undefined
-      const carried = new Set(allowed ? keyFields.filter((k) => allowed.has(k)) : keyFields)
+      const carried = new Set(allowed ? effectiveKeys.filter((k) => allowed.has(k)) : effectiveKeys)
       const type = schema.getType(typename) as GraphQLObjectType
       const version = versionFieldOf(type, options)
       if (version && (!allowed || allowed.has(version))) carried.add(version)
@@ -194,12 +209,8 @@ export function compileLive(
       for (const fragment of Object.values(fragments)) {
         if (fragment.typeCondition === typename) compare(fragmentNodes.get(fragment.name)!.selectionSet, fragment.name)
       }
-      const build = (fields: readonly string[]) => {
-        const source = `subscription ${operationName}${variables} { ${fieldName}${argumentUse} { ${eventFields} ${entity.name} { ${fields.join(" ")} } } }`
-        return compileNested(schema, [source], { ...options, streamProjection: true } as ProjectionOptions).operations[operationName]!
-      }
-      operation = build(carried.size ? [...carried] : keyFields)
-      thinOperation = build(keyFields)
+      operation = build(carried.size ? [...carried] : effectiveKeys)
+      thinOperation = build(effectiveKeys)
     }
     live[typename] = {
       typename,
@@ -213,7 +224,7 @@ export function compileLive(
       ...(started ? { startedField: started.field.name } : {}),
       ...(replay ? { afterArg: replay.arg.name, cursorField: replay.field.name } : {}),
       keyArgument: arg?.name ?? null,
-      keyFields,
+      keyFields: effectiveKeys,
       keyOptional: arg !== undefined && !isNonNullType(arg.type),
       operation,
       ...(thinOperation ? { thinOperation, rereadFragments: [...new Set(rereadFragments)] } : {}),
@@ -273,7 +284,9 @@ export function checkLivePolicies(
   liveUnavailable: readonly string[],
   options: CompileOptions,
   report: PolicyReporter,
-  policyProblems: string[]
+  policyProblems: string[],
+  operationNodes: readonly OperationDefinitionNode[] = [],
+  operations: Readonly<Record<string, OperationArtifact>> = {}
 ): void {
   // A type with a usable stream and no key can't be live. Its fragments are named for that cause, not for a missing stream.
   const keyless = (typename: string): boolean => {
@@ -287,6 +300,15 @@ export function checkLivePolicies(
       report("liveWithoutStream", node, keyless(typename)
         ? `${typename} has a Changed stream, but ${cause}, so it can't be live. ${fix}, use @live(enabled: false), or add @poll(reason: "why polling is needed")`
         : `${typename} has no usable Changed stream; use @live(enabled: false) or add @poll(reason: "why polling is needed")`)
+    }
+  }
+  for (const node of operationNodes) {
+    const followed = operations[node.name!.value]?.follows
+    if (!followed || pollReason(node)) continue
+    for (const typename of followed) {
+      if (liveUnavailable.includes(typename)) {
+        report("liveWithoutStream", node, `${typename} has no usable Changed stream; remove it from @follows or add @poll(reason: "why polling is needed")`)
+      }
     }
   }
   // Under any live setting, an unmarked fragment on a keyless type with a stream stays as it is and won't update on screen.

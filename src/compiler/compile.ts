@@ -33,6 +33,7 @@ import {
   LIFETIME_ENCODINGS,
   clientMetadataIndex,
   clientSchemaOf,
+  followsTypes,
   hasDirective,
   listTypes,
   pick,
@@ -284,6 +285,8 @@ function compileDocuments(
       throw new CompileError([`${name}: @sensitive cannot use @batch relations`])
     if (sensitive && [...used].some(fragmentName => fragments[fragmentName]?.live))
       throw new CompileError([`${name}: @sensitive cannot spread a live fragment; mark it @live(enabled: false) or use a fragment of its own`])
+    if (sensitive && node.directives?.some(d => d.name.value === "follows"))
+      throw new CompileError([`${name}: @sensitive cannot use @follows; a sensitive query is not watched or kept live`])
     const wireOperation = stripClientDirectives(augmented)
     const wireFragments = new Map([...augmentedFragments].map(([fragmentName, fragmentNode]) => [fragmentName, stripClientDirectives(fragmentNode)]))
     const wireUsed = usedFragments(wireOperation.selectionSet, wireFragments)
@@ -291,12 +294,15 @@ function compileDocuments(
       .map(definition => printStable(definition)).join("\n\n")
     const convertOptions = { ...options, conditionScope: `Operation ${name}`, conditionDefaults: operationDefaults.get(node)! } as ConvertOptions
     const normalization = convert(schema, augmented.selectionSet, rootType, augmentedFragments, true, convertOptions, compileNested)
+    const followed = !nested ? followsTypes(schema, node, normalization, rootType, options) : { problems: [] }
+    if (followed.problems.length) throw new CompileError(followed.problems)
     const reachable = reachableTypes(normalization)
     const paged = pagedSpecOf(schema, node, rootType, options)
     operations[name] = {
       kind: node.operation,
       ...(pollReason(node) ? { pollReason: pollReason(node) } : {}),
       lists: listTypes(schema, normalization, rootType, options),
+      ...(followed.types ? { follows: followed.types } : {}),
       ...(sensitive ? { sensitive: true } : {}),
       keys: pick(metadata.keys, reachable),
       versions: pick(metadata.versions, reachable),
@@ -314,12 +320,18 @@ function compileDocuments(
   }
   if (nested) return { operations, fragments, live: {}, liveUnavailable: [] }
   // Lists stay current for types the project made live. Live by default (R1) widens this; a list alone doesn't open a stream.
+  // Queries marked `@follows` add their followed types directly so key-less/derived views refresh through the same streams.
   const liveTypes = new Set(Object.values(fragments).filter((fragment) => fragment.live).map((fragment) => fragment.typeCondition))
+  const followedTypes = new Set<string>()
   for (const [name, operation] of Object.entries(operations)) {
-    operations[name] = { ...operation, lists: (operation.lists ?? []).filter((typename) => liveTypes.has(typename)) }
+    const follows = operation.follows ?? []
+    for (const typename of follows) followedTypes.add(typename)
+    const filteredLists = (operation.lists ?? []).filter((typename) => liveTypes.has(typename))
+    const merged = follows.length ? [...new Set([...filteredLists, ...follows])].sort() : filteredLists
+    operations[name] = { ...operation, lists: merged }
   }
-  const { live, liveUnavailable } = compileLive(schema, fragments, fragmentNodes, options, compileNested)
-  checkLivePolicies(schema, fragments, fragmentNodes, liveUnavailable, options, report, policyProblems)
+  const { live, liveUnavailable } = compileLive(schema, fragments, fragmentNodes, options, compileNested, followedTypes)
+  checkLivePolicies(schema, fragments, fragmentNodes, liveUnavailable, options, report, policyProblems, operationNodes, operations)
   // An area that matches nothing makes nothing live and says nothing, which is easy to take for a trial that's running.
   const liveAreas = typeof options.live === "object"
     ? buildLiveAreas(schema, fragments, fragmentNodes, liveUnavailable, paths, options)

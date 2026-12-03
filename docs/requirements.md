@@ -459,6 +459,21 @@ every stored record as it was; tests cover version ordering and disposal during 
 *Built:* `fragment.refetchNodes` where the schema has `nodes`, and `refetchBatch` (`maxNodes`, default 100, or `false`), tested
 against the mock network and run against the real router in `conformance/`.
 
+**R43. Type-signal follow mode for key-less and derived queries** ([#121](https://github.com/Dastari/graphql-orm-client/issues/121)).
+Queries over key-less view objects, custom count or summary resolvers, or derived projections can't be followed through `@live`
+records and aren't always covered by generated list or aggregate detection. An operation-level `@follows` directive declares which
+entity types a query depends on (`@follows(types: ["Ticket", "Vendor"])`), or derives them from the query's selection tree
+(`@follows`, including through key-less objects, count-only connections and aggregates). The live layer shares one un-narrowed
+`<Type>Changed` stream per followed type across `@follows` queries and `@live` record/list holders, emitting a minimal signal
+subscription when no `@live` fragments exist for that type, and coalesces re-reads through `live.minRereadMs`, `liveHealth()`,
+`doctor` and `inspect()`.
+*Acceptance:* a key-less summary or count query marked `@follows(types: [...])` with no `@live` fragments opens one shared stream
+per followed type, coalesces a 100-event burst into bounded reads, shares a single stream with `@live` queries on the same type,
+handles keyless followed types, reconnect/replay and disposal, enforces `strict.liveWithoutStream` unless `@poll(reason)` is
+declared, and passes a real-router conformance check.
+*Built:* `@follows` (`OperationArtifact.follows`, merged into `lists`), signal-only `LiveArtifact` generation, keyless signal
+event dispatch, `doctor` probing, unit tests and real-router conformance.
+
 ## 4. Proving it
 
 **R20. A test kit.** `graphql-orm-client/test`: a mock transport keyed by operation name that validates

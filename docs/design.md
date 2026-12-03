@@ -27,6 +27,7 @@ needs is in [requirements.md](requirements.md).
 - [Compiler](#compiler)
 - [Store](#store)
 - [Live layer](#live-layer)
+- [Type-signal follow mode (R43)](#type-signal-follow-mode-r43)
 - [Mutations](#mutations)
 - [Polling](#polling)
 - [Pagination](#pagination)
@@ -1328,6 +1329,40 @@ list used 1 stream with 0 capacity refusals; a legacy artifact hit 32 streams wi
 SUBSCRIPTION_LIMIT_EXCEEDED refusals. Mocks cover bursts, inactive reads, version conflicts,
 identity disposal, collection, overlap, reconnect recovery and a load-more race. No browser or
 server-main run was performed for R3.
+
+### Type-signal follow mode (R43)
+
+Queries over key-less view objects, custom count/summary resolvers, or projections derived from other entities can't be kept
+current through `@live` records alone. Mark the query with `@follows` so it refreshes whenever any followed type emits a
+`Changed` event ([#121](https://github.com/Dastari/graphql-orm-client/issues/121)):
+
+```graphql
+# Explicit: list the types whose Changed events invalidate this query.
+query DashboardSummary @follows(types: ["Ticket", "Vendor"]) {
+  Summary { OpenCount ActiveVendors }
+}
+
+# Selection-derived: follow every reachable object type (including through key-less objects,
+# count-only connections and generated aggregates) that has a usable Changed stream.
+query LatestDashboard @follows {
+  Dashboard { Headline Latest { Id Title } }
+}
+```
+
+- **Directives & validation:** `@follows(types: [String!])` is client-only and stripped before sending. An explicit `types` list
+  must be non-empty and name object types in the schema; `@follows` with no `types` fails if the selection reaches no type with a
+  usable `Changed` stream. `@sensitive` cannot combine with `@follows`. A followed type with no usable `Changed` stream fails
+  `strict.liveWithoutStream` unless the query declares `@poll(reason: "...")`.
+- **Shared streams & signal projections:** followed types are recorded in `OperationArtifact.follows` and merged into
+  `OperationArtifact.lists`. If the project already has `@live` fragments on a followed type, `@follows` queries share that
+  type's existing `LiveArtifact` and single un-narrowed stream (zero extra WebSocket operations). If no `@live` fragment exists
+  for a followed type, the compiler generates a minimal signal-only `LiveArtifact` selecting only key fields (or `__typename` for
+  a keyless type with a usable stream), included in `persistedManifest` and probed by `doctor`.
+- **Runtime semantics:** uses the same un-narrowed stream lifecycle, `live.minRereadMs` burst coalescing, `changed_started`,
+  `changed_replay` / `SUBSCRIPTION_REPLAY_RESET`, `live.listStreams: false` / `list-key-required` fallback polling,
+  `liveHealth()`, `inspect()`, retention/GC, and synchronous identity disposal as R3 list streams. On keyless followed types or
+  signal frames where no entity id can be derived, an event with a non-null `Action` still notifies followed/list holders without
+  writing bogus records to the store.
 ### Sensitive operations (R9)
 
 Declare `@sensitive` on a query or mutation. Generation records `sensitive: true` and strips
