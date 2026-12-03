@@ -53,7 +53,13 @@ const buildEnv = ormAtLeast(0, 187, 0)
     }
   : {}
 // From 0.143.0 `schema_roots!` needs a handwritten root's field names; the attribute doesn't exist before then.
-await run('cargo', ['build', '--locked', ...(ormAtLeast(0, 143, 0) ? ['--features', 'root-field-names'] : []), '--manifest-path', `${scratch}/service/Cargo.toml`], buildEnv)
+// From 0.221.0 `modern-orm` enables opt-in Changed/aggregate/mutation features (changed_started, changed_replay,
+// key_only_deletes, aggregate_source, mutation_error_codes, mutation_error_outcome, subscription_selection_unsupported_code).
+const features = [
+  ...(ormAtLeast(0, 143, 0) ? ['root-field-names'] : []),
+  ...(ormAtLeast(0, 221, 0) ? ['modern-orm'] : []),
+]
+await run('cargo', ['build', '--locked', ...(features.length ? ['--features', features.join(',')] : []), '--manifest-path', `${scratch}/service/Cargo.toml`], buildEnv)
 await run('cargo', ['install', '--git', 'https://github.com/Dastari/graphql-orm', '--tag', version, 'graphql-orm-router', '--locked', '--debug', '--root', `${scratch}/router`, '--force'])
 // The tag sets the router version too. Read it from what was installed, so the suite can tell router behaviours apart.
 const installed = JSON.parse(await readFile(`${scratch}/router/.crates2.json`, 'utf8')).installs

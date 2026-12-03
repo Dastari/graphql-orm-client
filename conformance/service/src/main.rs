@@ -151,7 +151,38 @@ impl FaultStreams {
         graphql_orm::futures::stream::iter(1..=count.clamp(0, 100_000))
     }
 }
+#[cfg(feature = "modern-orm")]
+#[derive(GraphQLEntity, GraphQLOperations, Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[graphql_entity(
+    backend = "sqlite",
+    table = "notices",
+    plural = "Notices",
+    aggregate = true,
+    aggregate_source = true,
+    changed_started = true,
+    changed_replay = true,
+    key_only_deletes,
+    mutation_error_codes,
+    node_id,
+    auth = "none",
+    default_sort = "id ASC"
+)]
+struct Notice {
+    #[primary_key]
+    #[graphql_orm(auto_generated = false)]
+    #[filterable(type = "string")]
+    #[sortable]
+    id: String,
+    #[filterable(type = "string")]
+    #[sortable]
+    message: String,
+    #[graphql_orm(version = "managed", default = "0")]
+    version: i64,
+}
+#[cfg(not(feature = "modern-orm"))]
 schema_roots! { backend: "sqlite", auth: "none", query_custom_ops: [], extra_subscription_types: [FaultStreams], generated_mutations: "denylist", generated_mutation_denylist: [Slot], entities: [Widget, Vendor, Slot, Ticket], }
+#[cfg(feature = "modern-orm")]
+schema_roots! { backend: "sqlite", auth: "none", query_custom_ops: [], extra_subscription_types: [FaultStreams], generated_mutations: "denylist", generated_mutation_denylist: [Slot], entities: [Widget, Vendor, Slot, Ticket, Notice], }
 
 static REFUSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 struct AllowEntity;
@@ -261,18 +292,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     db.set_event_channel_capacity(8192);
     db.set_entity_policy(AllowEntity);
     db.set_row_policy(Rows);
+    #[cfg(feature = "modern-orm")]
+    let db = db
+        .with_subscription_selection_unsupported_code(true)
+        .with_mutation_error_outcome(true)
+        .with_subscription_authority_recheck_interval(std::time::Duration::from_secs(1));
+    let entities = vec![
+        Widget::metadata(),
+        Vendor::metadata(),
+        Slot::metadata(),
+        Ticket::metadata(),
+        #[cfg(feature = "modern-orm")]
+        Notice::metadata(),
+    ];
     let plan = db
         .schema()
-        .plan_migration_to_entities(
-            "init",
-            "conformance",
-            &[
-                Widget::metadata(),
-                Vendor::metadata(),
-                Slot::metadata(),
-                Ticket::metadata(),
-            ],
-        )
+        .plan_migration_to_entities("init", "conformance", &entities)
         .await?;
     db.schema()
         .apply_migration(&plan, ApplyOptions::default())
@@ -348,6 +383,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/preimage",
             post(|| async {
                 PREIMAGE.store(true, std::sync::atomic::Ordering::SeqCst);
+                "ok"
+            }),
+        )
+        .route(
+            "/no-preimage",
+            post(|| async {
+                PREIMAGE.store(false, std::sync::atomic::Ordering::SeqCst);
                 "ok"
             }),
         )
