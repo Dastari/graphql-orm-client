@@ -213,8 +213,10 @@ export interface OperationArtifact<TData = unknown, TVariables = Record<string, 
   readonly normalization: readonly Selection[]
   /** Types whose full stream omits fields selected by this query. Absent in legacy artifacts. */
   readonly liveReread?: readonly string[]
-  /** Entity types shown in lists, including count-only connections. Absent in legacy artifacts. */
+  /** Entity types shown in lists, including count-only connections and `@follows` targets. Absent in legacy artifacts. */
   readonly lists?: readonly string[]
+  /** Entity types explicitly or automatically followed by `@follows` on this query. Absent when `@follows` is not used. */
+  readonly follows?: readonly string[]
   /** Key fields per concrete type, in primary-key order. */
   readonly keys: Readonly<Record<string, readonly string[]>>
   /** Explicit lifetime policy selected by the generator. */

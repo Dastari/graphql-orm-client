@@ -42,7 +42,16 @@ export function processLiveEvent(
         : null
     : null)
   const id = target ? identify(target, keys) : null
-  if (id === null) return
+  if (id === null) {
+    if (payload[actionField] != null) {
+      const listHolders = new Set(listHoldersOf(lists, typename))
+      if (listHolders.size) {
+        onReceived(typename)
+        onEvent(listHolders, typename, thin, rereadFragments)
+      }
+    }
+    return
+  }
   // A stream without keys carries every record of the type; only held records are written.
   onReceived(typename)
   const listHolders = new Set(listHoldersOf(lists, typename))

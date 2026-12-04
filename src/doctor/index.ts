@@ -161,6 +161,13 @@ function fragmentsByType(compiled: CompileResult): Map<string, string[]> {
     list.push(name)
     result.set(fragment.typeCondition, list)
   }
+  for (const [name, operation] of Object.entries(compiled.operations)) {
+    for (const typename of operation.follows ?? []) {
+      const list = result.get(typename) ?? []
+      if (!list.includes(name)) list.push(name)
+      result.set(typename, list)
+    }
+  }
   for (const list of result.values()) list.sort()
   return result
 }
@@ -373,7 +380,7 @@ function withoutStream(typename: string, names: readonly string[], compiled: Com
   const reasons = new Set<string>()
   const undeclared: string[] = []
   for (const name of names) {
-    const reason = compiled.fragments[name]?.pollReason
+    const reason = compiled.fragments[name]?.pollReason ?? compiled.operations[name]?.pollReason
     if (reason) reasons.add(JSON.stringify(reason))
     else if (implicit.has(name)) reasons.add("implicit (live default)")
     else undeclared.push(name)

@@ -134,6 +134,7 @@ catalogue. This client is built on those guarantees.
 | --- | --- | --- |
 | A table with page numbers | `@paged`, `usePagedQuery` | `/react` |
 | Infinite scroll | `@connection`, `loadMore` | `/react` |
+| Key-less summaries, custom counts, or derived queries kept current by type changes | `@follows`, `@follows(types: [...])` | generator, main |
 | Changing data | `useMutation`, `client.mutate`; `mutateOutcome` when the UI must say whether a write happened | `/react`, main |
 | A secret that must stay out of the store | `@sensitive` | main |
 | Telling one failure from another (a stale version, an expired cursor, an outage, a coded mutation result) | `classifyError`, `classifyMutationResult` | main |

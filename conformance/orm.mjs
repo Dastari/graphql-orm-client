@@ -456,6 +456,33 @@ try {
  countQuery.close(); countClient.dispose(); await countWs.dispose()
  await post('mutation { DeleteWidget(Id: "count-new") { Success } }')
  pass('R15 aliased counts and generated aggregate refresh after external creation')
+ // R43 (#121): @follows opens a signal-only stream with no @live fragments and refreshes key-less/count queries on change.
+ {
+  const followed = compile(schema, [
+    `query FollowCounts @follows(types: ["Widget"]) {
+      Widgets { PageInfo { TotalCount } }
+      WidgetsAggregate(GroupBy: [], Metrics: [{Operator: COUNT}], GroupLimit: 1) { Metrics { Kind Value } }
+    }`,
+  ])
+  assert.deepEqual(followed.operations.FollowCounts.follows, ['Widget'])
+  assert.deepEqual(followed.operations.FollowCounts.lists, ['Widget'])
+  assert(followed.live.Widget && !followed.live.Widget.thinOperation)
+  const followWs = createWs({ url: routerUrl.replace('http:', 'ws:'), webSocketImpl: WebSocket, connectionParams: {authorization: `Bearer ${token}`}, retryAttempts: Infinity })
+  const followClient = createClient({ network: createHttpNetwork({url:routerUrl,headers}), live: { artifacts: followed.live, ...graphqlWsTransport(followWs), minRereadMs: 0, debounceMs: 0, settleMs: false, onDiagnostic: null } })
+  const followQuery = followClient.watchQuery(followed.operations.FollowCounts, {})
+  followQuery.open()
+  await until('initial @follows counts', () => followQuery.getState().data?.Widgets.PageInfo.TotalCount != null)
+  await sleep(300)
+  const beforeFollow = followQuery.getState().data.Widgets.PageInfo.TotalCount
+  await create('follow-new', 'Follow new')
+  await until('@follows refresh after external creation', () => {
+    const data = followQuery.getState().data
+    return data?.Widgets.PageInfo.TotalCount === beforeFollow + 1 && data.WidgetsAggregate[0].Metrics[0].Value === String(beforeFollow + 1)
+  })
+  followQuery.close(); followClient.dispose(); await followWs.dispose()
+  await post('mutation { DeleteWidget(Id: "follow-new") { Success } }')
+  pass('R43 @follows signal-only stream refreshes count and aggregate query without @live fragments')
+ }
  // A real create above rows on a page with room keeps them all, and a rename elsewhere reaches a row still shown.
  {
   const roomy=compile(schema,[`fragment RoomyRow on Widget @live { Name }`,`query Roomy($Page: PageInput) { Widgets(OrderBy: [{ Name: ASC }, { Id: ASC }], Page: $Page) @connection(key: "roomy") { Edges { Node { Id ...RoomyRow } } } }`])

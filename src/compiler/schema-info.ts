@@ -45,6 +45,7 @@ import {
 const CLIENT_DIRECTIVES = parse(`
   directive @batch(foreignKey: String, root: String!, key: String, limit: Int = 100) on FIELD
   directive @live(enabled: Boolean = true) on FRAGMENT_DEFINITION
+  directive @follows(types: [String!]) on QUERY
   directive @poll(reason: String!) on QUERY | FRAGMENT_DEFINITION
   directive @sensitive on QUERY | MUTATION
   directive @connection(key: String!, paging: [String!]) on FIELD
@@ -397,6 +398,57 @@ export function keylessCause(typename: string, options: CompileOptions): { cause
   return options.keys && typename in options.keys
     ? { cause: `its identity is configured off (keys: { ${typename}: null })`, fix: "Remove that keys entry or name its key fields" }
     : { cause: `the compiler finds no key fields for it (no Id field and no ${typename}KeyInput)`, fix: `Name them in keys: { ${typename}: [...] }` }
+}
+
+/** Resolve `@follows` on a query operation: explicit `types` validated against the schema, or selection-derived types with usable `Changed` streams. */
+export function followsTypes(
+  schema: GraphQLSchema,
+  node: OperationDefinitionNode,
+  normalization: readonly Selection[],
+  rootType: GraphQLCompositeType,
+  options: CompileOptions
+): { readonly types?: readonly string[]; readonly problems: readonly string[] } {
+  const directive = node.directives?.find((d) => d.name.value === "follows")
+  if (!directive) return { problems: [] }
+  const name = node.name?.value ?? "<anonymous>"
+  const arg = directive.arguments?.find((a) => a.name.value === "types")
+  if (arg) {
+    const raw: string[] = []
+    if (arg.value.kind === Kind.STRING) raw.push(arg.value.value)
+    else if (arg.value.kind === Kind.LIST) {
+      for (const item of arg.value.values) {
+        if (item.kind === Kind.STRING) raw.push(item.value)
+      }
+    }
+    if (raw.length === 0) return { problems: [`Operation ${name}: @follows(types: [...]) needs at least one type name`] }
+    const problems: string[] = []
+    const resolved = new Set<string>()
+    for (const typename of raw) {
+      const type = schema.getType(typename)
+      if (!type) problems.push(`Operation ${name}: @follows names unknown type ${typename}`)
+      else if (!isObjectType(type)) problems.push(`Operation ${name}: @follows type ${typename} is not an object type`)
+      else resolved.add(type.name)
+    }
+    return { types: [...resolved].sort(), problems }
+  }
+  const candidates = new Set<string>([
+    ...reachableTypes(normalization),
+    ...listTypes(schema, normalization, rootType, options),
+  ])
+  const derived = [...candidates]
+    .filter((typename) => {
+      const type = schema.getType(typename)
+      return !!type && isObjectType(type) && !!changedStreamOf(schema, typename, options)
+    })
+    .sort()
+  if (derived.length === 0) {
+    return {
+      problems: [
+        `Operation ${name}: @follows found no type with a usable Changed stream in its selection; list the types explicitly with @follows(types: ["..."])`,
+      ],
+    }
+  }
+  return { types: derived, problems: [] }
 }
 
 /** Read connection identity from schema structure, even when the document selects only totals. */

@@ -193,6 +193,7 @@ export const RECORD_VERSION = "RecordVersion"
 
 export const CLIENT_DIRECTIVE_NAMES = new Set([
   "live",
+  "follows",
   "poll",
   "connection",
   "refetchable",
