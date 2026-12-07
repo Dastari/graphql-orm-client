@@ -330,12 +330,31 @@ export function reachableTypes(selections: readonly Selection[], found = new Set
 }
 
 /**
+ * The subscription root field for a type's `Changed` stream: explicit `liveField`, else `clientMetadata`
+ * `root_field`, else `${typename}Changed` when present on `Subscription`, else camelCase `${lcFirst(typename)}Changed`.
+ */
+export function changedFieldName(
+  schema: GraphQLSchema,
+  typename: string,
+  options: CompileOptions,
+  entityMeta?: ClientMetadataEntity
+): string {
+  if (options.liveField) return options.liveField(typename)
+  if (entityMeta?.changed_stream?.root_field) return entityMeta.changed_stream.root_field
+  const pascal = `${typename}Changed`
+  const fields = schema.getSubscriptionType()?.getFields()
+  if (!fields || pascal in fields) return pascal
+  const camel = `${typename[0]!.toLowerCase()}${typename.slice(1)}Changed`
+  return camel in fields ? camel : pascal
+}
+
+/**
  * A type's usable `Changed` subscription: an object payload with the entity and an action, and no
  * required argument besides the key. It says nothing about whether the type has a key.
  */
 export function changedStreamOf(schema: GraphQLSchema, typename: string, options: CompileOptions) {
   const entityMeta = options.clientMetadata ? clientMetadataIndex(options.clientMetadata).get(typename) : undefined
-  const fieldName = options.liveField?.(typename) ?? entityMeta?.changed_stream?.root_field ?? `${typename}Changed`
+  const fieldName = changedFieldName(schema, typename, options, entityMeta)
   const subField = schema.getSubscriptionType()?.getFields()[fieldName]
   const payload = subField ? getNamedType(subField.type) : undefined
   if (!subField || !payload || !isObjectType(payload)) return undefined
