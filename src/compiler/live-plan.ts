@@ -17,7 +17,7 @@ import {
 import type { FragmentArtifact, LiveArtifact, OperationArtifact, Selection } from "../artifact.js"
 import { batchForeignKey } from "./batch.js"
 import { declaredArguments } from "./fragment-arguments.js"
-import { changedStreamOf, clientMetadataIndex, keyFieldsOf, keylessCause, pollReason, versionFieldOf } from "./schema-info.js"
+import { changedFieldName, changedStreamOf, clientMetadataIndex, keyFieldsOf, keylessCause, pollReason, versionFieldOf } from "./schema-info.js"
 import { conditionOf, localsOf, never } from "./selections.js"
 import {
   CompileError,
@@ -332,7 +332,7 @@ export function checkLivePolicies(
     if (!fragment || fragment.live || node.directives?.some((directive) => directive.name.value === "live")) return false
     const type = schema.getType(fragment.typeCondition)
     if (!type || !isObjectType(type) || !keyFieldsOf(schema, type.name, options)) return false
-    const rootField = options.liveField?.(type.name) ?? meta.get(type.name)?.changed_stream?.root_field ?? `${type.name}Changed`
+    const rootField = changedFieldName(schema, type.name, options, meta.get(type.name))
     return !!schema.getSubscriptionType()?.getFields()[rootField]
   }).map(([name]) => name)
   if (notLive.length && level !== "off") {

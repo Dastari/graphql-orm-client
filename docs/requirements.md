@@ -474,6 +474,15 @@ declared, and passes a real-router conformance check.
 *Built:* `@follows` (`OperationArtifact.follows`, merged into `lists`), signal-only `LiveArtifact` generation, keyless signal
 event dispatch, `doctor` probing, unit tests and real-router conformance.
 
+**R44. Generated modules compile cleanly under strict unused-local checks, and camelCase `Changed` streams resolve without extra config** ([#123](https://github.com/Dastari/graphql-orm-client/issues/123)).
+Generated TypeScript modules import only the runtime types they actually reference (`LiveArtifact`, plus `FragmentArtifact`,
+`FragmentRefs`, `OperationArtifact`, `RelationState` only where emitted), so projects with `noUnusedLocals: true` don't fail
+with `TS6196`. When neither `liveField` nor `clientMetadata` names a subscription field and `${Type}Changed` is absent from
+`Subscription`, the compiler falls back to camelCase `${lcFirst(Type)}Changed` automatically.
+*Acceptance:* generated modules without `@batch`, fragments, or spreads compile under `tsc --noEmit` with `noUnusedLocals: true`,
+and a camelCase `<type>Changed` schema compiles `@live`, `@follows`, and `strict.fragmentNotLive` without manual `liveField` or
+`clientMetadata`. *Built.*
+
 ## 4. Proving it
 
 **R20. A test kit.** `graphql-orm-client/test`: a mock transport keyed by operation name that validates

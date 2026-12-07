@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { extractDocuments, generate } from "../src/compiler/index.js"
+import { compile, extractDocuments, generate } from "../src/compiler/index.js"
 import { documents, schema } from "./fixtures.js"
 
 const root = join(import.meta.dirname, "..")
@@ -164,7 +164,11 @@ export async function usage() {
     )
     writeFileSync(
       join(outDir, "tsconfig.json"),
-      JSON.stringify({ extends: "../../tsconfig.json", include: ["./*.ts"], compilerOptions: { noEmit: true } })
+      JSON.stringify({
+        extends: "../../tsconfig.json",
+        include: ["./*.ts"],
+        compilerOptions: { noEmit: true, noUnusedLocals: true, noUnusedParameters: true },
+      })
     )
     const tsc = join(root, "node_modules", ".bin", "tsc")
     let output = ""
@@ -202,4 +206,83 @@ it("emits a schema fingerprint only when persistence is enabled", () => {
   const s = buildSchema(`type Query { value: String }`)
   expect(generate(s, [`query One { value }`])).not.toContain('export const schemaHash')
   expect(generate(s, [`query One { value }`], {persistence:true})).toMatch(/export const schemaHash = "[a-f0-9]{64}"/)
+})
+
+it("imports only the runtime types referenced by the generated module (#123)", () => {
+  const s = buildSchema(`
+    type Query {
+      Ticket(Id: ID!): Ticket
+      Vendors(Where: VendorWhereInput, Page: PageInput): VendorConnection!
+    }
+    input VendorWhereInput { Id: IdFilter }
+    input IdFilter { InList: [ID!] }
+    input PageInput { Limit: Int, Offset: Int }
+    type VendorConnection { Edges: [VendorEdge!]! }
+    type VendorEdge { Node: Vendor! }
+    type Vendor { Id: ID!, Name: String! }
+    type Ticket { Id: ID!, Title: String!, VendorId: ID!, Vendor: Vendor }
+  `)
+  const queryOnly = generate(s, [`query One($Id: ID!) { Ticket(Id: $Id) { Id Title } }`], { importFrom: "pkg" })
+  expect(queryOnly).toContain('import type { LiveArtifact, OperationArtifact } from "pkg"')
+
+  const fragmentOnly = generate(s, [`fragment Row on Ticket { Title }`], { importFrom: "pkg" })
+  expect(fragmentOnly).toContain('import type { FragmentArtifact, LiveArtifact } from "pkg"')
+
+  const withSpread = generate(s, [
+    `fragment Row on Ticket { Title }`,
+    `query One($Id: ID!) { Ticket(Id: $Id) { ...Row } }`,
+  ], { importFrom: "pkg" })
+  expect(withSpread).toContain('import type { FragmentArtifact, FragmentRefs, LiveArtifact, OperationArtifact } from "pkg"')
+  expect(withSpread).not.toContain("RelationState")
+
+  const withBatch = generate(s, [
+    `fragment VendorName on Vendor { Name }`,
+    `fragment Row on Ticket { Vendor @batch(foreignKey: "VendorId", root: "Vendors", key: "Id") { ...VendorName } }`,
+    `query One($Id: ID!) { Ticket(Id: $Id) { ...Row } }`,
+  ], { importFrom: "pkg" })
+  expect(withBatch).toContain('import type { FragmentArtifact, FragmentRefs, LiveArtifact, OperationArtifact, RelationState } from "pkg"')
+})
+
+it("falls back to camelCase <type>Changed subscriptions when PascalCase is absent (#123)", () => {
+  const camelSchema = buildSchema(`
+    type Query {
+      widgetItem(Id: ID!): WidgetItem
+      summary: Summary!
+    }
+    type Summary { count: Int! }
+    type WidgetItem { Id: ID!, title: String! }
+    type Subscription {
+      widgetItemChanged(keys: [ID!]): WidgetItemChangedEvent!
+    }
+    type WidgetItemChangedEvent { action: String!, widgetItem: WidgetItem }
+  `)
+  const compiled = compile(camelSchema, [
+    `fragment ItemRow on WidgetItem @live { title }`,
+    `query Page($Id: ID!) { widgetItem(Id: $Id) { ...ItemRow } }`,
+    `query Counts @follows { widgetItem(Id: "1") { title } }`,
+  ])
+  expect(compiled.live.WidgetItem?.field).toBe("widgetItemChanged")
+  expect(compiled.live.WidgetItem?.operation.text).toContain("widgetItemChanged(keys: $keys)")
+  expect(compiled.operations.Counts?.follows).toEqual(["WidgetItem"])
+
+  const warnings: string[] = []
+  compile(camelSchema, [`fragment Unmarked on WidgetItem { title }`], {
+    onWarning: (msg) => warnings.push(msg),
+  })
+  expect(warnings).toEqual([expect.stringContaining("Fragment Unmarked won't update on screen")])
+
+  // Explicit liveField and PascalCase still take precedence when present.
+  const bothSchema = buildSchema(`
+    type Query { Widget(Id: ID!): Widget }
+    type Widget { Id: ID!, Name: String! }
+    type Subscription {
+      WidgetChanged(Keys: [ID!]): WidgetEvent!
+      widgetChanged(keys: [ID!]): WidgetEvent!
+    }
+    type WidgetEvent { Action: String!, Widget: Widget }
+  `)
+  const pascalWins = compile(bothSchema, [`fragment Row on Widget @live { Name }`])
+  expect(pascalWins.live.Widget?.field).toBe("WidgetChanged")
+  const explicitWins = compile(bothSchema, [`fragment Row on Widget @live { Name }`], { liveField: () => "widgetChanged" })
+  expect(explicitWins.live.Widget?.field).toBe("widgetChanged")
 })

@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.15 (2026-12-07)
+
+Install from the GitHub release archive:
+`pnpm add https://github.com/Dastari/graphql-orm-client/releases/download/v0.1.0-alpha.15/graphql-orm-client-0.1.0-alpha.15.tgz`.
+
+Regenerate (`graphql-orm-client generate`) to pick up trimmed runtime type imports (`#123`) and, where used, `@follows` artifacts (`#121`) or camelCase `<type>Changed` streams (`#123`). No breaking changes or migration steps.
+
+### Fixed: generated modules no longer emit unused runtime type imports under `noUnusedLocals`
+
+The generator used to import `FragmentArtifact`, `FragmentRefs`, `LiveArtifact`, `OperationArtifact`, and `RelationState` unconditionally, causing `TS6196` in TypeScript projects with `noUnusedLocals: true` when a document set didn't use `@batch`, fragments, or fragment spreads ([#123](https://github.com/Dastari/graphql-orm-client/issues/123)). It now imports only the runtime types referenced by the generated module.
+
+Also included from [#123](https://github.com/Dastari/graphql-orm-client/issues/123): when neither `liveField` nor `clientMetadata` names a subscription field and `${Type}Changed` is absent from `Subscription`, the compiler now falls back to camelCase `${lcFirst(Type)}Changed` automatically for `@live`, `@follows`, and `strict.fragmentNotLive`.
+
+Regenerate (`graphql-orm-client generate`) to get the trimmed import list.
 
 ### Added: `@follows` type-signal follow mode for key-less and derived queries
 

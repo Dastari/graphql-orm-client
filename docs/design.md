@@ -419,7 +419,10 @@ artifact per root:
   fragment references to hand down.
 - **Live subscription document.** For roots that contain `@live` fragments, a subscription
   with full and keys-only projections for each type; legacy generation can retain fragment spreading.
-- **Types.** TypeScript result, variable and fragment-reference types. A variable or input object
+- **Types.** TypeScript result, variable and fragment-reference types. The generated module imports only the runtime types it
+  actually references (`LiveArtifact`, plus `FragmentArtifact`, `FragmentRefs`, `OperationArtifact` and `RelationState` only when
+  used), so projects with `noUnusedLocals: true` compile cleanly ([#123](https://github.com/Dastari/graphql-orm-client/issues/123)).
+  A variable or input object
   field is optional when it is nullable or has a default. A non-null one with a default is optional
   but not nullable (`readonly Limit?: number`): leaving it out applies the server's default, and an
   explicit `null` is invalid ([#65](https://github.com/Dastari/graphql-orm-client/issues/65)).
