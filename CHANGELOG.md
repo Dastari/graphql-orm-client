@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.15 (2026-12-07)
+
+Install from the GitHub release archive:
+`pnpm add https://github.com/Dastari/graphql-orm-client/releases/download/v0.1.0-alpha.15/graphql-orm-client-0.1.0-alpha.15.tgz`.
+
+Regenerate (`graphql-orm-client generate`) to pick up trimmed runtime type imports (`#123`) and, where used, `@follows` artifacts (`#121`) or camelCase `<type>Changed` streams (`#123`). No breaking changes or migration steps.
 
 ### Fixed: generated modules no longer emit unused runtime type imports under `noUnusedLocals`
 
