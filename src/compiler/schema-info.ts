@@ -29,7 +29,7 @@ import {
 } from "graphql"
 import type { ArgumentSpec, ListDependency, LiveMode, Selection, SelectionCondition } from "../artifact.js"
 import type { LifetimePolicy } from "../store/lifetime.js"
-import { hasDefault } from "./print.js"
+import { defaultValueOf, hasDefault } from "./print.js"
 import {
   CLIENT_DIRECTIVE_NAMES,
   CompileError,
@@ -569,9 +569,10 @@ function buildListDependency(
     const lower = argDef.name.toLowerCase()
     const named = getNamedType(argDef.type)
     if (isPagingArg(argDef, pagingArgNames)) return true
+    const schemaDefault = spec === undefined ? defaultValueOf(argDef) : undefined
     if (lower === "where" && isInputObjectType(named)) {
-      const effective = spec ?? (argDef.defaultValue !== undefined && argDef.defaultValue !== null
-        ? { kind: "literal" as const, name: argDef.name, value: argDef.defaultValue }
+      const effective = spec ?? (schemaDefault !== undefined && schemaDefault !== null
+        ? { kind: "literal" as const, name: argDef.name, value: schemaDefault }
         : undefined)
       if (effective) {
         where = effective
@@ -584,13 +585,13 @@ function buildListDependency(
       return true
     }
     if ((lower === "orderby" || lower === "order") && isInputObjectType(named)) {
-      const effective = spec ?? (argDef.defaultValue !== undefined && argDef.defaultValue !== null
-        ? { kind: "literal" as const, name: argDef.name, value: argDef.defaultValue }
+      const effective = spec ?? (schemaDefault !== undefined && schemaDefault !== null
+        ? { kind: "literal" as const, name: argDef.name, value: schemaDefault }
         : undefined)
       if (effective) orderBy = effective
       return true
     }
-    return spec === undefined && (argDef.defaultValue === undefined || argDef.defaultValue === null)
+    return spec === undefined && (schemaDefault === undefined || schemaDefault === null)
   }
 
   for (const arg of args) {
