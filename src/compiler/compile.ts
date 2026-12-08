@@ -35,6 +35,7 @@ import {
   clientSchemaOf,
   followsTypes,
   hasDirective,
+  listDependencies,
   listTypes,
   pick,
   pollReason,
@@ -298,10 +299,12 @@ function compileDocuments(
     if (followed.problems.length) throw new CompileError(followed.problems)
     const reachable = reachableTypes(normalization)
     const paged = pagedSpecOf(schema, node, rootType, options)
+    const rawListDeps = !nested ? listDependencies(schema, normalization, rootType, node, options) : {}
     operations[name] = {
       kind: node.operation,
       ...(pollReason(node) ? { pollReason: pollReason(node) } : {}),
       lists: listTypes(schema, normalization, rootType, options),
+      ...(Object.keys(rawListDeps).length ? { listDeps: rawListDeps } : {}),
       ...(followed.types ? { follows: followed.types } : {}),
       ...(sensitive ? { sensitive: true } : {}),
       keys: pick(metadata.keys, reachable),
@@ -328,7 +331,14 @@ function compileDocuments(
     for (const typename of follows) followedTypes.add(typename)
     const filteredLists = (operation.lists ?? []).filter((typename) => liveTypes.has(typename))
     const merged = follows.length ? [...new Set([...filteredLists, ...follows])].sort() : filteredLists
-    operations[name] = { ...operation, lists: merged }
+    const followSet = new Set(follows)
+    const listDeps = operation.listDeps
+      ? Object.fromEntries(
+          Object.entries(operation.listDeps).filter(([typename]) => filteredLists.includes(typename) && !followSet.has(typename))
+        )
+      : undefined
+    const { listDeps: _dropped, ...rest } = operation
+    operations[name] = { ...rest, lists: merged, ...(listDeps && Object.keys(listDeps).length ? { listDeps } : {}) }
   }
   const { live, liveUnavailable } = compileLive(schema, fragments, fragmentNodes, options, compileNested, followedTypes)
   checkLivePolicies(schema, fragments, fragmentNodes, liveUnavailable, options, report, policyProblems, operationNodes, operations)

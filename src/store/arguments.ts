@@ -70,6 +70,10 @@ export function fragmentScope(fragment: string, args: readonly FragmentArgumentS
   return scope
 }
 
+export function resolveArgument(spec: ArgumentSpec, variables: Variables): unknown {
+  return resolve(spec, variables)
+}
+
 /** The resolved value of one argument, or undefined when the field doesn't take it. */
 export function argumentValue(args: readonly ArgumentSpec[], name: string, variables: Variables): unknown {
   const spec = args.find((arg) => arg.name === name)

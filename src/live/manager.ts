@@ -20,7 +20,7 @@ import {
   type GraphQLErrors,
 } from "./errors.js"
 import { addHoldersOfType, checkKeyIdentity, collectHeld, coveredIds, listHoldersOf, planWantedStreams, streamCoverage } from "./planning.js"
-import type { ActiveType, LiveEnd, LiveEndReason, LiveOptions, LiveTypeStatus, RefusedEntry, RestartState, ResyncCallback, Targets } from "./types.js"
+import type { ActiveType, LiveEnd, LiveEndReason, LiveEventDetail, LiveOptions, LiveTypeStatus, RefusedEntry, RestartState, ResyncCallback, Targets } from "./types.js"
 
 const cursorKeyOf = (typename: string, key: string) => `${typename}\0${key}`
 
@@ -33,7 +33,7 @@ export class LiveManager {
   private declare readonly artifacts: Readonly<Record<string, LiveArtifact>>
   private declare readonly options: LiveOptions
   /** `stale` means the event carried nothing the holders can use, so they always read again. */
-  private declare readonly onEvent: (holders: ReadonlySet<string>, typename: string, stale: boolean, fragments: readonly string[]) => void
+  private declare readonly onEvent: (holders: ReadonlySet<string>, typename: string, stale: boolean, fragments: readonly string[], detail?: LiveEventDetail) => void
 
   /** Cumulative failed/refused subscribe attempts, including full projection refusals. */
   readonly refusedStreams: number = 0
@@ -74,7 +74,7 @@ export class LiveManager {
     resync: ResyncCallback = () => {},
     onChange: (timing?: boolean) => void = () => {},
     onRefusalChange: () => void = () => {},
-    onEvent: (holders: ReadonlySet<string>, typename: string, stale: boolean, fragments: readonly string[]) => void = () => {}
+    onEvent: (holders: ReadonlySet<string>, typename: string, stale: boolean, fragments: readonly string[], detail?: LiveEventDetail) => void = () => {}
   ) {
     const activeMap = this.active
     const artifacts = options.artifacts ?? {}
@@ -293,7 +293,7 @@ export class LiveManager {
                   noteEvent(typename)
                   if (!started) burst.note(typename)
                 },
-                (h, t, s, f) => this.onEvent(h, t, s, f),
+                (h, t, s, f, d) => this.onEvent(h, t, s, f, d),
                 (cursor) => cursors.set(cursorKey, cursor)
               )
             },

@@ -2,7 +2,7 @@ import type { OperationArtifact, Selection } from "./artifact.js"
 import type { Client, ExecuteOptions, QueryStatus } from "./client.js"
 import type { QueryResource } from "./client/query-resource.js"
 import type { ReadCause } from "./health.js"
-import type { LiveManager } from "./live.js"
+import type { LiveEventDetail, LiveManager } from "./live.js"
 import { stableStringify, type Variables } from "./store/arguments.js"
 import type { LifetimeState } from "./store/lifetime.js"
 import { readSelections } from "./store/read.js"
@@ -268,9 +268,9 @@ class StoreInspector implements Inspector {
     )
     if (client.live) {
       this.detach.add(
-        patchInternal(client.live, "onEvent", (onEvent) => (holders, typename, stale, fragments) => {
-          link.inspector?.marked(holders, typename, stale, fragments)
-          onEvent(holders, typename, stale, fragments)
+        patchInternal(client.live, "onEvent", (onEvent) => (holders, typename, stale, fragments, detail) => {
+          link.inspector?.marked(holders, typename, stale, fragments, detail)
+          onEvent(holders, typename, stale, fragments, detail)
         })
       )
     }
@@ -316,12 +316,12 @@ class StoreInspector implements Inspector {
   }
 
   /** An event reached `holders`: note which of them the client will read again, and why, as its own handler decides. */
-  private marked(holders: ReadonlySet<string>, typename: string, stale: boolean, fragments: readonly string[]): void {
+  private marked(holders: ReadonlySet<string>, typename: string, stale: boolean, fragments: readonly string[], detail?: LiveEventDetail): void {
     try {
       const client = this.client
       if (!client) return
       for (const resource of client["resources"].values()) {
-        if (resource.users === 0 || !holders.has(resource.key) || !resource.needsEventReread(typename, stale, fragments)) continue
+        if (resource.users === 0 || !holders.has(resource.key) || !resource.needsEventReread(typename, stale, fragments, detail)) continue
         if (this.marks.has(resource.key)) continue
         this.marks.set(resource.key, { cause: resource.artifact.lists?.includes(typename) ? "list" : "event", typename })
         this.onClose(resource)

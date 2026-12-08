@@ -43,8 +43,15 @@ same order and with loaded pages kept. A count or generated aggregate of a live 
   - `@paged` keeps its page. `@connection` reads what's loaded, `live.maxRereadRows` (100) rows per request: offset in one request, keyset
     in up to `live.maxRereadPages` (10). Set `maxRereadRows` to the service's maximum page size. Past the bound it keeps the loaded tail
     and sets `QueryState.listRefreshTruncated`: show that on screen, because those rows may be stale.
-- **Rate limit:** automatic reads are limited per query by `live.minRereadMs` (2000): one at the start of a burst and one at the end, a read
-  already running is followed by one more, and they wait while the page is hidden.
+  - **Skipping unaffected `UPDATED` re-reads:** on regenerated modules, a root list or count query skips its automatic HTTP re-read on a
+    non-propagated, full `UPDATED` event for an already-held record when every field referenced by its `Where` and `OrderBy` arguments was
+    carried by the stream and unchanged since the query's last read (the record still updates in-place in the store). `CREATED`, `DELETED`,
+    `PROPAGATED`, thin, unheld, uncarried filter/sort fields, relation filters, `@follows`, aggregates and nested lists still re-read. Set
+    `live.listReread: "always"` to restore unconditional re-reads globally, or pass `listReread` per query (`watchQuery`, `loadQuery`,
+    `useQuery`, `usePagedQuery`).
+- **Rate limit:** automatic reads are limited per query by `live.minRereadMs` (default 2000 ms, overridable per query via `minRereadMs` on
+  `watchQuery`, `loadQuery`, `useQuery`, and `usePagedQuery` — useful for sidebar counts or high-churn lists): one at the start of a burst
+  and one at the end, a read already running is followed by one more, and they wait while the page is hidden.
 - **After a burst:** graphql-orm-router before 0.9.0 can drop frames under a burst with no signal (graphql-orm#359), so after at least 32 events on a type settle,
   the queries holding it read once more. That's one extra read per burst per query, coalesced across types. `live.burstRead` adjusts or turns it off.
   From router 0.9.0 a drop ends the streams with `SUBSCRIPTION_CONTINUITY_LOST`, and they restart and read on their own.

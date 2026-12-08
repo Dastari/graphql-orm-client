@@ -11,7 +11,7 @@ import {
   type LiveTypeHealth,
   type ReadCause,
 } from "../health.js"
-import { LiveManager, type LiveOptions, type SubscriptionSink } from "../live.js"
+import { LiveManager, type ListRereadPolicy, type LiveOptions, type SubscriptionSink } from "../live.js"
 import { RESPONSE_FIELD_MISSING, missingFieldMessage, missingFields } from "../missing.js"
 import { rootKeys, wasNotSent, writeStatus, type WriteOutcome } from "../outcome.js"
 import { withoutErrorNulls } from "../partial.js"
@@ -115,15 +115,16 @@ export class Client {
           () => {
             for (const resource of this.resources.values()) resource.refreshFallbackPoll()
           },
-          (holders, typename, stale, fragments) => {
+          (holders, typename, stale, fragments, detail) => {
             for (const resource of this.resources.values()) {
-              if (holders.has(resource.key) && resource.needsEventReread(typename, stale, fragments)) resource.readAgain()
+              if (holders.has(resource.key) && resource.needsEventReread(typename, stale, fragments, detail)) resource.readAgain()
             }
           }
         )
       : null
     this.rereadOptions = options.live
     this.minRereadMs = Math.max(1, options.live?.minRereadMs ?? 2000)
+    this.listReread = options.live?.listReread ?? "affected"
     this.clock = options.live?.now ?? Date.now
     const fallback = options.live?.onDiagnostic === undefined ? defaultDiagnostic : options.live.onDiagnostic
     this.onDiagnostic = fallback
@@ -206,6 +207,8 @@ export class Client {
 
   /** Interval for automatic stale and confirming reads. */
   readonly minRereadMs: number
+  /** Client default list re-read policy for in-place `UPDATED` events. */
+  readonly listReread: ListRereadPolicy
   /** Bound automatic loaded-connection refresh work. */
   get connectionRereadLimits(): { pages: number; rows: number } { return { pages: Math.max(1, this.rereadOptions?.maxRereadPages ?? 10), rows: Math.max(1, this.rereadOptions?.maxRereadRows ?? 100) } }
   private readonly rereadOptions: LiveOptions | undefined
@@ -628,7 +631,7 @@ export class Client {
     options: FetchPolicy | WatchOptions = "store-and-network"
   ): WatchedQuery<T> & { open(): void; close(): void } {
     if (artifact.sensitive) throw new Error(`${artifact.name}: @sensitive queries use client.query; watched results retain values`)
-    const { policy = "store-and-network", pollMs } = typeof options === "string" ? { policy: options } : options
+    const { policy = "store-and-network", pollMs, minRereadMs, listReread } = typeof options === "string" ? { policy: options } : options
     if (pollMs !== undefined && !artifact.pollReason?.trim()) {
       const message = `Operation ${artifact.name}: pollMs needs @poll(reason: "why polling is needed") on the query. Add it and regenerate, or set polling.undeclared.`
       const setting = this.polling.undeclared
@@ -665,12 +668,16 @@ export class Client {
           }
         }
         if (pollMs !== undefined) shared.addPoll(token, pollMs)
+        if (minRereadMs !== undefined) shared.addMinRereadMs(token, minRereadMs)
+        if (listReread !== undefined) shared.addListReread(token, listReread)
         shared.open()
       },
       close: () => {
         if (!opened) return
         opened = false
         shared.removePoll(token)
+        shared.removeMinRereadMs(token)
+        shared.removeListReread(token)
         shared.close()
         if (shared.users === 0 && this.resources.get(key) === shared) {
           this.resources.delete(key)
@@ -704,11 +711,15 @@ export class Client {
    */
   loadQuery<T, V extends Variables>(
     artifact: OperationArtifact<T, V>, variables: V,
-    options: { signal?: AbortSignal; timeoutMs?: number } = {}
+    options: { signal?: AbortSignal; timeoutMs?: number; minRereadMs?: number; listReread?: ListRereadPolicy } = {}
   ): LoadedQuery<T> {
     const timeoutMs = options.timeoutMs ?? 30_000
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RangeError("loadQuery timeoutMs must be positive and finite")
-    const watched = this.watchQuery(artifact, variables, "store-or-network")
+    const watched = this.watchQuery(artifact, variables, {
+      policy: "store-or-network",
+      ...(options.minRereadMs !== undefined ? { minRereadMs: options.minRereadMs } : {}),
+      ...(options.listReread !== undefined ? { listReread: options.listReread } : {}),
+    })
     let disposed = false
     let open = false
     let finishCancellation!: () => void

@@ -50,7 +50,7 @@ function setup(name = "List", options: { listStreams?: boolean; legacy?: boolean
   const artifact = options.legacy ? { ...compiled.operations[name]!, lists: undefined } : compiled.operations[name]!
   const query = client.watchQuery<any>(artifact, { Where: { Name: "outside" }, Page: name === "Keyset" ? { limit: 2 } : { Limit: 2, Offset: name === "Paged" ? 4 : 0 } })
   const open = async () => { query.open(); await clock.tick() }
-  const emit = (id = "unheld", action: "UPDATED" | "CREATED" | "DELETED" = "UPDATED", version = 1) => streams.one("LiveWidget").emit(row(id, version), { action })
+  const emit = (id = "unheld", action: "UPDATED" | "CREATED" | "DELETED" = "UPDATED", version = 1) => streams.one("LiveWidget").emit({ ...row(id, version), Name: renamed.get(id) ?? id }, { action })
   return { client, clock, streams, network, query, open, emit, rename: (id: string, name: string) => renamed.set(id,name), rows: (value: string[]) => { rows = value }, active: (value: boolean) => { active = value }, wait: (value: typeof wait) => { wait = value }, ids: () => query.getState().data?.[name === "Keyset" ? "Scroll" : "Widgets"].Edges.map((e: any) => e.Node.__id ?? e.Node) }
 }
 

@@ -11,11 +11,14 @@ import {
   isObjectType,
   isScalarType,
   parse,
+  valueFromASTUntyped,
   visit,
   type ASTNode,
   type FieldNode,
   type FragmentDefinitionNode,
+  type GraphQLArgument,
   type GraphQLCompositeType,
+  type GraphQLField,
   type GraphQLInputObjectType,
   type GraphQLNamedType,
   type GraphQLObjectType,
@@ -24,7 +27,7 @@ import {
   type OperationDefinitionNode,
   type SelectionSetNode,
 } from "graphql"
-import type { LiveMode, Selection } from "../artifact.js"
+import type { ArgumentSpec, ListDependency, LiveMode, Selection, SelectionCondition } from "../artifact.js"
 import type { LifetimePolicy } from "../store/lifetime.js"
 import { hasDefault } from "./print.js"
 import {
@@ -519,4 +522,205 @@ export function listTypes(schema: GraphQLSchema, selections: readonly Selection[
     if (isCompositeType(type)) for (const name of listTypes(schema, selection.selections, type, options)) result.add(name)
   }
   return [...result].sort()
+}
+
+const PAGING_SCALAR_ARGS = new Set(["first", "last", "after", "before", "limit", "offset"])
+const PAGING_INPUT_FIELDS = new Set(["limit", "offset", "after", "before", "first", "last", "includetotalcount", "cursor"])
+
+function isPagingArg(argDef: GraphQLArgument, pagingArgNames: ReadonlySet<string>): boolean {
+  const lower = argDef.name.toLowerCase()
+  const named = getNamedType(argDef.type)
+  if (PAGING_SCALAR_ARGS.has(lower) && isScalarType(named)) return true
+  if ((lower === "page" || pagingArgNames.has(argDef.name)) && isInputObjectType(named)) {
+    const fields = Object.keys(named.getFields())
+    return fields.length > 0 && fields.every((name) => PAGING_INPUT_FIELDS.has(name.toLowerCase()))
+  }
+  return false
+}
+
+function collectSpecVariables(spec: ArgumentSpec, out: Set<string>): void {
+  switch (spec.kind) {
+    case "variable":
+      out.add(spec.variable)
+      break
+    case "object":
+      for (const field of spec.fields) collectSpecVariables(field, out)
+      break
+    case "list":
+      for (const item of spec.items) collectSpecVariables(item, out)
+      break
+  }
+}
+
+function buildListDependency(
+  fieldDef: GraphQLField<unknown, unknown>,
+  args: readonly ArgumentSpec[],
+  pagingArgNames: ReadonlySet<string>,
+  varDefaults: ReadonlyMap<string, unknown>,
+  conditions: readonly SelectionCondition[]
+): ListDependency | null {
+  const argDefs = new Map(fieldDef.args.map((arg) => [arg.name, arg]))
+  const passed = new Map(args.map((arg) => [arg.name, arg]))
+  let where: ArgumentSpec | undefined
+  let orderBy: ArgumentSpec | undefined
+  let combinators: readonly string[] | undefined
+
+  const classify = (argDef: GraphQLArgument, spec: ArgumentSpec | undefined): boolean => {
+    const lower = argDef.name.toLowerCase()
+    const named = getNamedType(argDef.type)
+    if (isPagingArg(argDef, pagingArgNames)) return true
+    if (lower === "where" && isInputObjectType(named)) {
+      const effective = spec ?? (argDef.defaultValue !== undefined && argDef.defaultValue !== null
+        ? { kind: "literal" as const, name: argDef.name, value: argDef.defaultValue }
+        : undefined)
+      if (effective) {
+        where = effective
+        const selfRefs = Object.values(named.getFields())
+          .filter((f) => getNamedType(f.type) === named)
+          .map((f) => f.name)
+          .sort()
+        if (selfRefs.length) combinators = selfRefs
+      }
+      return true
+    }
+    if ((lower === "orderby" || lower === "order") && isInputObjectType(named)) {
+      const effective = spec ?? (argDef.defaultValue !== undefined && argDef.defaultValue !== null
+        ? { kind: "literal" as const, name: argDef.name, value: argDef.defaultValue }
+        : undefined)
+      if (effective) orderBy = effective
+      return true
+    }
+    return spec === undefined && (argDef.defaultValue === undefined || argDef.defaultValue === null)
+  }
+
+  for (const arg of args) {
+    const def = argDefs.get(arg.name)
+    if (!def || !classify(def, arg)) return null
+  }
+  for (const def of fieldDef.args) {
+    if (passed.has(def.name)) continue
+    if (!classify(def, undefined)) return null
+  }
+
+  const referencedVars = new Set<string>()
+  if (where) collectSpecVariables(where, referencedVars)
+  if (orderBy) collectSpecVariables(orderBy, referencedVars)
+  const defaults: Record<string, unknown> = {}
+  for (const name of referencedVars) {
+    if (varDefaults.has(name)) defaults[name] = varDefaults.get(name)
+  }
+  return {
+    ...(where ? { where } : {}),
+    ...(orderBy ? { orderBy } : {}),
+    ...(combinators ? { combinators } : {}),
+    ...(Object.keys(defaults).length ? { defaults } : {}),
+    ...(conditions.length ? { conditions } : {}),
+  }
+}
+
+/**
+ * Derive per-type root list/connection filter and sort dependencies for an operation.
+ * Any type that also appears as an aggregate, nested list, abstract list, or with unknown/custom
+ * arguments is omitted so it always re-reads conservatively.
+ */
+export function listDependencies(
+  schema: GraphQLSchema,
+  selections: readonly Selection[],
+  rootType: GraphQLCompositeType,
+  node: OperationDefinitionNode,
+  options: CompileOptions
+): Record<string, readonly ListDependency[]> {
+  if (node.operation !== "query") return {}
+  const names = { ...DEFAULT_CONNECTION, ...options.connection }
+  const varDefaults = new Map<string, unknown>()
+  for (const def of node.variableDefinitions ?? []) {
+    if (def.defaultValue) varDefaults.set(def.variable.name.value, valueFromASTUntyped(def.defaultValue))
+  }
+  const sites = new Map<string, ListDependency[]>()
+  const unsafe = new Set<string>()
+  const markUnsafe = (type: GraphQLNamedType) => {
+    if (isObjectType(type)) unsafe.add(type.name)
+    else if (isAbstractType(type)) for (const possible of schema.getPossibleTypes(type)) unsafe.add(possible.name)
+  }
+
+  const walk = (
+    current: readonly Selection[],
+    parent: GraphQLCompositeType,
+    atRoot: boolean,
+    inheritedConditions: readonly SelectionCondition[]
+  ) => {
+    for (const selection of current) {
+      const nextConditions = selection.conditions ? [...inheritedConditions, ...selection.conditions] : inheritedConditions
+      if (selection.kind === "inline") {
+        const target = selection.typeCondition ? (schema.getType(selection.typeCondition) as GraphQLCompositeType | undefined) ?? parent : parent
+        walk(selection.selections, target, atRoot, nextConditions)
+        continue
+      }
+      if (selection.kind !== "link" || !("getFields" in parent)) continue
+      const fieldDef = parent.getFields()[selection.fieldName]
+      if (!fieldDef) continue
+      const type = getNamedType(fieldDef.type)
+      const unwrapped = isNonNullType(fieldDef.type) ? fieldDef.type.ofType : fieldDef.type
+      const pagingArgNames = new Set<string>([
+        ...(selection.connection?.paging ?? []),
+        ...(options.connection?.paging ?? []),
+      ])
+
+      const recordSite = (itemType: GraphQLNamedType) => {
+        if (!atRoot || !isObjectType(itemType)) {
+          markUnsafe(itemType)
+          return
+        }
+        const dep = buildListDependency(fieldDef, selection.args, pagingArgNames, varDefaults, nextConditions)
+        if (!dep) {
+          unsafe.add(itemType.name)
+          return
+        }
+        const list = sites.get(itemType.name) ?? []
+        list.push(dep)
+        sites.set(itemType.name, list)
+      }
+
+      if (isListType(unwrapped) && isObjectType(type)) {
+        const fields = type.getFields()
+        const hasBuckets = "Groups" in fields || "groups" in fields || "Metrics" in fields || "metrics" in fields
+        const sourceField = hasBuckets ? (fields.SourceEntity ?? fields.sourceEntity) : undefined
+        const sourceType = sourceField ? getNamedType(sourceField.type) : undefined
+        if (sourceType && isObjectType(sourceType)) {
+          markUnsafe(sourceType)
+        } else if (type.name === "GraphqlAggregateResultRow") {
+          const candidates = new Set<string>()
+          const inputs = new Set(fieldDef.args.map((arg) => getNamedType(arg.type)).filter(isInputObjectType))
+          for (const candidate of Object.values(parent.getFields())) {
+            if (!candidate.args.some((arg) => inputs.has(getNamedType(arg.type) as GraphQLInputObjectType))) continue
+            const connection = getNamedType(candidate.type)
+            if (!isObjectType(connection)) continue
+            const edgeField = connection.getFields()[names.edges]
+            const edgeType = edgeField && getNamedType(edgeField.type)
+            const nodeField = edgeType && isObjectType(edgeType) ? edgeType.getFields()[names.node] : undefined
+            if (nodeField) candidates.add(getNamedType(nodeField.type).name)
+          }
+          if (candidates.size === 1) markUnsafe(schema.getType([...candidates][0]!)!)
+        } else {
+          recordSite(type)
+        }
+      } else if (isListType(unwrapped)) {
+        markUnsafe(type)
+      }
+      if (isObjectType(type)) {
+        const edges = type.getFields()[names.edges]
+        const edge = edges && getNamedType(edges.type)
+        const nodeField = edge && isObjectType(edge) ? edge.getFields()[names.node] : undefined
+        if (nodeField) recordSite(getNamedType(nodeField.type))
+      }
+      if (isCompositeType(type)) walk(selection.selections, type, false, nextConditions)
+    }
+  }
+
+  walk(selections, rootType, true, [])
+  const result: Record<string, readonly ListDependency[]> = {}
+  for (const [typename, deps] of [...sites].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    if (!unsafe.has(typename)) result[typename] = deps
+  }
+  return result
 }
