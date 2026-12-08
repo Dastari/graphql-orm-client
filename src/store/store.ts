@@ -124,6 +124,8 @@ export class Store {
   readonly deletedRecords: "omit" | undefined
   private readonly records = new Map<string, StoredRecord>()
   private readonly changed = new Set<string>()
+  /** Publish number when `typename\0field` last changed via a non-optimistic write or rollback. */
+  private readonly fieldChangedAt = new Map<string, number>()
   private readonly subscriptions = new Set<Subscription>()
   private readonly retained = new Map<string, Retention>()
   private disposed = false
@@ -295,16 +297,29 @@ export class Store {
     return record
   }
 
-  setField(record: StoredRecord, key: string, value: StoredValue): void {
+  /** Whether any optimistic mutation layer is currently active. */
+  get hasOptimisticLayers(): boolean {
+    return this.layers.size > 0
+  }
+
+  /** Whether `typename.field` changed on any stored record after `sincePublish`. */
+  fieldChangedSince(typename: string, field: string, sincePublish: number): boolean {
+    return (this.fieldChangedAt.get(`${typename}\0${field}`) ?? -1) > sincePublish
+  }
+
+  setField(record: StoredRecord, key: string, value: StoredValue, markNew = false): void {
     this.restoreBlocked?.add(record.__id)
     if (!this.journal && this.restored.delete(record.__id)) this.changed.add(record.__id)
+    const hadKey = record.fields.has(key)
     const previous = record.fields.get(key)
-    if (record.fields.has(key) && sameValue(previous, value)) return
+    if (hadKey && sameValue(previous, value)) return
     this.backup(record.__id)
     if (this.journal) {
       const written = this.journal.written.get(record.__id) ?? new Map<string, StoredValue>()
       written.set(key, value)
       this.journal.written.set(record.__id, written)
+    } else if ((hadKey || markNew) && record.__id !== ROOT_ID) {
+      this.fieldChangedAt.set(`${record.__typename}\0${key}`, this.publishCount + 1)
     }
     if ((typeof value === "object" && value !== null) || (typeof previous === "object" && previous !== null)) this.structural.add(record.__id)
     record.fields.set(key, value)
@@ -356,6 +371,7 @@ export class Store {
         }
         if (backup && backup.fields.has(key)) record.fields.set(key, backup.fields.get(key))
         else record.fields.delete(key)
+        if (record.__id !== ROOT_ID) this.fieldChangedAt.set(`${record.__typename}\0${key}`, this.publishCount + 1)
         this.changed.add(id)
       }
       // A record the layer created, and nothing else has written to, goes away again.
@@ -556,6 +572,7 @@ export class Store {
     this.relation = undefined
     this.refreshRelations = undefined
     this.changed.clear()
+    this.fieldChangedAt.clear()
     this.structural.clear()
   }
 
@@ -585,7 +602,7 @@ function sameRef(a: unknown, b: unknown): boolean {
   return l === r
 }
 
-function sameValue(a: unknown, b: unknown): boolean {
+export function sameValue(a: unknown, b: unknown): boolean {
   if (a === b) return true
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false
   return JSON.stringify(a) === JSON.stringify(b)

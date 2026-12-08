@@ -28,6 +28,7 @@ import {
   type QueryState,
 } from "../client.js"
 import type { LiveHealth, LiveTypeHealth } from "../health.js"
+import type { ListRereadPolicy } from "../live.js"
 import { stableStringify, type Variables } from "../store/arguments.js"
 import { recycle, type Selector, type Snapshot, type Store } from "../store/store.js"
 
@@ -75,6 +76,10 @@ export interface QueryOptions {
   readonly policy?: FetchPolicy
   /** Refetch on this interval while mounted; another value (or none) replaces it. */
   readonly pollMs?: number
+  /** Minimum interval in milliseconds between automatic event-triggered re-reads of this query. */
+  readonly minRereadMs?: number
+  /** Override `live.listReread` (`"affected"` or `"always"`) while mounted. */
+  readonly listReread?: ListRereadPolicy
   /** Send nothing and report `idle`, as `variables: null` does. */
   readonly skip?: boolean
 }
@@ -109,8 +114,10 @@ export function useQuery<T = unknown, V extends Variables = Variables>(
     () => ({
       ...(options.policy ? { policy: options.policy } : {}),
       ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
+      ...(options.minRereadMs !== undefined ? { minRereadMs: options.minRereadMs } : {}),
+      ...(options.listReread !== undefined ? { listReread: options.listReread } : {}),
     }),
-    [options.policy, options.pollMs]
+    [options.policy, options.pollMs, options.minRereadMs, options.listReread]
   )
   const watched = useMemo(
     () => (effective === null || (typeof window === "undefined" && options.serverSnapshot !== "legacy") ? null : client.watchQuery<T, V>(artifact, effective, watchOptions)),

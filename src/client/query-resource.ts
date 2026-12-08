@@ -1,9 +1,10 @@
-import type { ConnectionSpec, LinkSelection, OperationArtifact } from "../artifact.js"
+import type { ConnectionSpec, LinkSelection, ListDependency, OperationArtifact } from "../artifact.js"
 import type { LiveHolding, ReadCause } from "../health.js"
+import type { ListRereadPolicy, LiveEventDetail } from "../live.js"
 import { hadNoResponse, markNoResponse } from "../outcome.js"
-import type { Variables } from "../store/arguments.js"
+import { included, resolveArgument, type Variables } from "../store/arguments.js"
 import { readSelections } from "../store/read.js"
-import { ROOT_ID, intersects, type Snapshot } from "../store/store.js"
+import { ROOT_ID, intersects, type Snapshot, type Store } from "../store/store.js"
 import type { Client } from "./client.js"
 import { connectionsOf, findConnections, type ConnectionInfo, type ConnectionRefresh } from "./connections.js"
 import { selectorOf } from "./fragments.js"
@@ -32,6 +33,94 @@ function asError(error: unknown): Error {
   const name = (error as { name?: unknown } | null)?.name
   if (typeof name === "string") wrapped.name = name
   return hadNoResponse(error) ? markNoResponse(wrapped) : wrapped
+}
+
+function mergeDefaults(variables: Variables, defaults: Readonly<Record<string, unknown>>): Variables {
+  const merged: Record<string, unknown> = { ...variables }
+  for (const [name, value] of Object.entries(defaults)) {
+    if (merged[name] === undefined) merged[name] = value
+  }
+  return merged
+}
+
+function fieldClean(
+  field: string,
+  unchangedFields: ReadonlySet<string>,
+  store: Store,
+  typename: string,
+  lastReadPublish: number
+): boolean {
+  return unchangedFields.has(field) && !store.fieldChangedSince(typename, field, lastReadPublish)
+}
+
+function whereUnaffected(
+  value: unknown,
+  combinators: readonly string[] | undefined,
+  unchangedFields: ReadonlySet<string>,
+  store: Store,
+  typename: string,
+  lastReadPublish: number
+): boolean {
+  if (value === null || value === undefined) return true
+  if (typeof value !== "object" || Array.isArray(value)) return false
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (entry === null || entry === undefined) continue
+    if (combinators?.includes(key)) {
+      if (Array.isArray(entry)) {
+        for (const item of entry) {
+          if (!whereUnaffected(item, combinators, unchangedFields, store, typename, lastReadPublish)) return false
+        }
+      } else if (!whereUnaffected(entry, combinators, unchangedFields, store, typename, lastReadPublish)) {
+        return false
+      }
+      continue
+    }
+    if (!fieldClean(key, unchangedFields, store, typename, lastReadPublish)) return false
+  }
+  return true
+}
+
+function orderByUnaffected(
+  value: unknown,
+  unchangedFields: ReadonlySet<string>,
+  store: Store,
+  typename: string,
+  lastReadPublish: number
+): boolean {
+  if (value === null || value === undefined) return true
+  const entries = Array.isArray(value) ? value : [value]
+  for (const entry of entries) {
+    if (entry === null || entry === undefined) continue
+    if (typeof entry !== "object" || Array.isArray(entry)) return false
+    for (const [key, direction] of Object.entries(entry as Record<string, unknown>)) {
+      if (direction === null || direction === undefined) continue
+      if (!fieldClean(key, unchangedFields, store, typename, lastReadPublish)) return false
+    }
+  }
+  return true
+}
+
+function listDepsUnaffected(
+  deps: readonly ListDependency[],
+  variables: Variables,
+  unchangedFields: ReadonlySet<string>,
+  store: Store,
+  typename: string,
+  lastReadPublish: number
+): boolean {
+  for (const dep of deps) {
+    if (!included(dep.conditions, variables)) continue
+    const effective = dep.defaults ? mergeDefaults(variables, dep.defaults) : variables
+    if (dep.where) {
+      const value = resolveArgument(dep.where, effective)
+      if (!whereUnaffected(value, dep.combinators, unchangedFields, store, typename, lastReadPublish)) return false
+    }
+    if (dep.orderBy) {
+      const value = resolveArgument(dep.orderBy, effective)
+      if (!orderByUnaffected(value, unchangedFields, store, typename, lastReadPublish)) return false
+    }
+  }
+  return true
 }
 
 export class QueryResource<T> implements WatchedQuery<T> {
@@ -88,6 +177,10 @@ export class QueryResource<T> implements WatchedQuery<T> {
 
   /** Poll intervals asked for by each open handle; the shortest wins. */
   private readonly pollRequests = new Map<object, number>()
+  /** Per-handle `minRereadMs` overrides; the shortest wins. */
+  private readonly minRereadRequests = new Map<object, number>()
+  /** Per-handle `listReread` overrides; `"always"` wins over `"affected"`. */
+  private readonly listRereadRequests = new Map<object, ListRereadPolicy>()
   private fallbackPoll = false
   private pollTimer: unknown = null
   private pollMs: number | null = null
@@ -100,6 +193,45 @@ export class QueryResource<T> implements WatchedQuery<T> {
 
   removePoll(token: object): void {
     if (this.pollRequests.delete(token)) this.schedulePoll()
+  }
+
+  /** Set per-handle `minRereadMs` until `removeMinRereadMs(token)`. */
+  addMinRereadMs(token: object, ms: number): void {
+    this.minRereadRequests.set(token, Math.max(1, ms))
+    this.rescheduleReread()
+  }
+
+  removeMinRereadMs(token: object): void {
+    if (this.minRereadRequests.delete(token)) this.rescheduleReread()
+  }
+
+  /** Set per-handle `listReread` until `removeListReread(token)`. */
+  addListReread(token: object, policy: ListRereadPolicy): void {
+    this.listRereadRequests.set(token, policy)
+  }
+
+  removeListReread(token: object): void {
+    this.listRereadRequests.delete(token)
+  }
+
+  private effectiveMinRereadMs(): number {
+    if (this.minRereadRequests.size === 0) return this.client.minRereadMs
+    return Math.min(...this.minRereadRequests.values())
+  }
+
+  private effectiveListReread(): ListRereadPolicy {
+    for (const policy of this.listRereadRequests.values()) {
+      if (policy === "always") return "always"
+    }
+    if (this.listRereadRequests.size > 0) return "affected"
+    return this.client.listReread
+  }
+
+  private rescheduleReread(): void {
+    if (this.rereadTimer === null || !this.rereadPending) return
+    this.client.cancelReread(this.rereadTimer)
+    this.rereadTimer = null
+    this.drainReread()
   }
 
   private schedulePoll(): void {
@@ -391,11 +523,14 @@ export class QueryResource<T> implements WatchedQuery<T> {
     })
     for (let attempt = 0; ; attempt++) {
       let applied = false
+      const sentPublish = this.client.store.publishes
+      let beforeWritePublish = sentPublish
       const apply = (snapshot: Snapshot<T>, errors: readonly GraphQLErrorLike[]) => {
         this.writing = false
         if (controller.signal.aborted || this.client.store.isDisposed) return
         applied = true
         this.lastReadAt = this.client.now()
+        this.lastReadPublish = beforeWritePublish === sentPublish ? this.client.store.publishes : sentPublish
         this.watch(snapshot)
         this.set({
           ...this.state,
@@ -413,7 +548,10 @@ export class QueryResource<T> implements WatchedQuery<T> {
           readCause: attempt > 0 ? "retry" : cause,
           beforeSend: once,
           signal: controller.signal,
-          beforeWrite: () => { this.writing = true },
+          beforeWrite: () => {
+            beforeWritePublish = this.client.store.publishes
+            this.writing = true
+          },
           afterPublish: apply,
           ...this.refreshOptions(restart),
         })
@@ -494,7 +632,7 @@ export class QueryResource<T> implements WatchedQuery<T> {
 
   private drainReread(): void {
     if (this.rereadWaiting || !this.rereadPending || this.rereadTimer !== null || this.users === 0 || this.client.store.isDisposed) return
-    const delay = Math.max(0, this.rereadAt + this.client.minRereadMs - this.client.now())
+    const delay = Math.max(0, this.rereadAt + this.effectiveMinRereadMs() - this.client.now())
     const active = (this.client.polling.isActive ?? defaultActive)()
     if (delay > 0 || !active) {
       this.rereadTimer = this.client.afterReread(() => {
@@ -519,10 +657,19 @@ export class QueryResource<T> implements WatchedQuery<T> {
     void this.fetch(this.rereadCause, () => { const request = {}; for (const sent of callbacks) sent(request) })
   }
 
-  /** Whether a projection omits something selected by this query's held fragments. */
-  needsEventReread(typename: string, stale: boolean, fragments: readonly string[]): boolean {
+  /** Whether an event requires this query to read again. */
+  needsEventReread(typename: string, stale: boolean, fragments: readonly string[], detail?: LiveEventDetail): boolean {
     const holding = this.liveHoldings.get(typename)
-    return this.artifact.lists?.includes(typename) === true || !!holding && (stale || this.artifact.liveReread?.includes(typename) === true || fragments.some((name) => this.artifact.fragments[name] !== undefined))
+    const recordNeedsReread =
+      !!holding &&
+      (detail?.recordId === undefined || holding.ids.has(detail.recordId)) &&
+      (stale || this.artifact.liveReread?.includes(typename) === true || fragments.some((name) => this.artifact.fragments[name] !== undefined))
+    if (recordNeedsReread) return true
+    if (this.artifact.lists?.includes(typename) !== true) return false
+    if (this.effectiveListReread() === "always") return true
+    const deps = this.artifact.listDeps?.[typename]
+    if (!deps || !detail?.unchangedFields || this.lastReadPublish === null) return true
+    return !listDepsUnaffected(deps, this.variables, detail.unchangedFields, this.client.store, typename, this.lastReadPublish)
   }
 
   private watch(snapshot: Snapshot<T>): void {
@@ -545,6 +692,7 @@ export class QueryResource<T> implements WatchedQuery<T> {
   }
 
   private lastReadAt: number | null = null
+  private lastReadPublish: number | null = null
   /** What this query holds through `@live` fragments, per type. */
   private liveHoldings = new Map<string, { ids: Set<string>; fragments: Set<string> }>()
 

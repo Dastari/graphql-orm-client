@@ -17,6 +17,8 @@ export interface NormalizeContext {
   readonly variables: Variables
   /** Collects the ids of objects stored under a path because they have no key. */
   readonly embedded?: Set<string>
+  /** True while normalizing a mutation response, so newly written fields still invalidate concurrent list reads. */
+  readonly mutation?: boolean
 }
 
 export function contextOf(artifact: OperationArtifact, variables: Variables): NormalizeContext {
@@ -60,8 +62,9 @@ export function normalize(
 ): void {
   store.configureLifetimes(context.lifetimes)
   const root = store.getOrCreate(rootId, rootTypename)
-  writeFields(store, root, rootTypename, selections, data, context, true)
-  store.wrote(root, selections, data, context.variables, false)
+  const effective = rootTypename === "Mutation" && !context.mutation ? { ...context, mutation: true } : context
+  writeFields(store, root, rootTypename, selections, data, effective, true)
+  store.wrote(root, selections, data, effective.variables, false)
 }
 
 /** False when the stored record is newer than the incoming one. Versions that can't be compared accept the write. */
@@ -111,7 +114,8 @@ function writeFields(
           store.setField(
             record,
             storageKey(selection.fieldName, selection.args, context.variables),
-            value[selection.responseKey]
+            value[selection.responseKey],
+            context.mutation === true
           )
         break
       }

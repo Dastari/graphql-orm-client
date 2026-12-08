@@ -185,7 +185,7 @@ describe("compiler-added identity and version fields", () => {
 
   it("a list's data stays the same object through an event for one of its rows", async () => {
     for (const [identityFields, changed] of [["selected", false], ["always", true]] as const) {
-      const { client, query, clock, change, reads } = await setup({ identityFields })
+      const { client, query, clock, change, reads, streams } = await setup({ identityFields })
       const before = query.getState().data!
       const shown: unknown[] = []
       query.subscribe(() => shown.push(query.getState().data))
@@ -193,10 +193,14 @@ describe("compiler-added identity and version fields", () => {
       // The event itself: only the store's write has happened, and the list's data changes only if it reads the version.
       expect(query.getState().data !== before).toBe(changed)
       expect(shown.some((data) => data !== before)).toBe(changed)
-      // A list also reads again after an event for its type, to see whether its rows changed; that read is coalesced.
+      // An unfiltered, unsorted list skips the HTTP re-read on an in-place UPDATED event (#125).
+      await clock.tick(5000)
+      expect(reads()).toBe(1)
+      if (!changed) expect(query.getState().data).toEqual(before)
+      // A CREATED event still triggers a coalesced list re-read.
+      streams.one("LiveTicket").emit(ticket("t5", 1), { action: "CREATED" })
       await clock.tick(5000)
       expect(reads()).toBe(2)
-      if (!changed) expect(query.getState().data).toEqual(before)
       client.dispose()
     }
   })

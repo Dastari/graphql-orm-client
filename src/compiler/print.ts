@@ -79,7 +79,7 @@ export function hasDefault(input: GraphQLArgument | GraphQLInputField): boolean 
 }
 
 /** The coerced default: graphql 16 keeps it in `defaultValue`; graphql 17 keeps the literal or external value in `default`. */
-function defaultValueOf(input: GraphQLArgument | GraphQLInputField): unknown {
+export function defaultValueOf(input: GraphQLArgument | GraphQLInputField): unknown {
   if (input.defaultValue !== undefined) return input.defaultValue
   const modern = (input as { default?: { literal?: ConstValueNode; value?: unknown } }).default
   if (!modern) return undefined

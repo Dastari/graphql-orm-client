@@ -193,6 +193,23 @@ export interface FragmentArtifact<TData = unknown, TName extends string = string
   readonly refetchNodes?: OperationArtifact
 }
 
+/**
+ * Filter and sort argument metadata for one root list/connection field on a query, used to skip
+ * automatic HTTP list re-reads on in-place `UPDATED` events when no referenced field changed.
+ */
+export interface ListDependency {
+  /** `Where`/`where` argument spec from the list field, when passed or defaulted in the schema. */
+  readonly where?: ArgumentSpec
+  /** `OrderBy`/`orderBy`/`Order`/`order` argument spec from the list field, when passed or defaulted. */
+  readonly orderBy?: ArgumentSpec
+  /** Self-referential logical combinator keys on the `Where` input type (e.g. `And`, `Not`, `Or`). */
+  readonly combinators?: readonly string[]
+  /** Operation variable defaults for variables referenced in `where` or `orderBy`. */
+  readonly defaults?: Readonly<Record<string, unknown>>
+  /** `@skip`/`@include` conditions governing the root list selection, when present. */
+  readonly conditions?: readonly SelectionCondition[]
+}
+
 export interface OperationArtifact<TData = unknown, TVariables = Record<string, unknown>> {
   /** Plain result only: no normalisation, retention, fragment references or live delivery. */
   readonly sensitive?: true
@@ -215,6 +232,13 @@ export interface OperationArtifact<TData = unknown, TVariables = Record<string, 
   readonly liveReread?: readonly string[]
   /** Entity types shown in lists, including count-only connections and `@follows` targets. Absent in legacy artifacts. */
   readonly lists?: readonly string[]
+  /**
+   * Root list/connection filter and sort dependencies per type in `lists`, used to skip
+   * automatic HTTP re-reads on in-place `UPDATED` events when no referenced field changed.
+   * A type in `lists` absent here (`@follows` targets, aggregates, nested lists, lists with
+   * custom arguments, or legacy artifacts) always re-reads on events.
+   */
+  readonly listDeps?: Readonly<Record<string, readonly ListDependency[]>>
   /** Entity types explicitly or automatically followed by `@follows` on this query. Absent when `@follows` is not used. */
   readonly follows?: readonly string[]
   /** Key fields per concrete type, in primary-key order. */

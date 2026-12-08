@@ -78,6 +78,32 @@ export interface LiveConnection {
   subscribe(listener: (change: { readonly reconnected: boolean; readonly closeCode?: number }) => void): () => void
 }
 
+/**
+ * When an in-place `UPDATED` event on a held record triggers an automatic HTTP re-read of a list
+ * or count query.
+ * - `"affected"` (default): skip the HTTP re-read when the event is a non-propagated, full `UPDATED`
+ *   on a held record and every field referenced by the query's `Where` and `OrderBy` arguments was
+ *   carried and unchanged since the query's last read. `CREATED`, `DELETED`, `PROPAGATED`, thin,
+ *   unheld, `@follows`, aggregate, nested-list, and unknown-argument queries still re-read.
+ * - `"always"`: re-read on every event for a type in `lists` (restores 0.1.0-alpha.15 behaviour).
+ */
+export type ListRereadPolicy = "affected" | "always"
+
+/**
+ * Extra metadata about an inbound `Changed` event passed to list/record re-read decisions.
+ */
+export interface LiveEventDetail {
+  /** The event's target record NodeId, when identified. */
+  readonly recordId?: string
+  /**
+   * When the event is a non-propagated, full `UPDATED` on an already-stored held record
+   * (with no active optimistic layers and not restored from persistence): the scalar field
+   * names present in the store before the event, carried by the event payload, and unchanged
+   * after normalization. Undefined otherwise (list holders must re-read).
+   */
+  readonly unchangedFields?: ReadonlySet<string>
+}
+
 export interface LiveOptions {
   /**
    * Repair silent router frame loss after bursts. On by default: 32 events, 500 ms quiet,
@@ -98,6 +124,11 @@ export interface LiveOptions {
   readonly maxRereadRows?: number
   /** Minimum interval between automatic re-reads of a query. Default 2000 ms. */
   readonly minRereadMs?: number
+  /**
+   * When an in-place `UPDATED` event on a held record triggers an automatic HTTP re-read of a list
+   * or count query. Default `"affected"`; set `"always"` to restore 0.1.0-alpha.15 behaviour.
+   */
+  readonly listReread?: ListRereadPolicy
   /**
    * Compiled live artifacts per type (`compile(...).live`). Leave it out to use `subscribe` only
    * for plain subscriptions (`client.subscribe`).

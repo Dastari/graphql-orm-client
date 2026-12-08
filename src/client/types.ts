@@ -1,6 +1,6 @@
 import type { OperationArtifact, Selection } from "../artifact.js"
 import type { ReadCause } from "../health.js"
-import type { LiveOptions } from "../live.js"
+import type { ListRereadPolicy, LiveOptions } from "../live.js"
 import type { WriteOutcome } from "../outcome.js"
 import type { Variables } from "../store/arguments.js"
 import type { Snapshot, StoreOptions } from "../store/store.js"
@@ -305,6 +305,18 @@ export interface WatchOptions {
   readonly policy?: FetchPolicy
   /** Refetch on this interval while the query is open. */
   readonly pollMs?: number
+  /**
+   * Minimum interval in milliseconds between automatic event-triggered re-reads of this query.
+   * Overrides `live.minRereadMs` (default 2000 ms) while this handle is open; when multiple
+   * handles share one query, the shortest configured interval wins.
+   */
+  readonly minRereadMs?: number
+  /**
+   * Override `live.listReread` for this query while this handle is open (`"affected"` skips
+   * HTTP re-reads on in-place `UPDATED` events when no filter or sort field changed; `"always"`
+   * re-reads on every event). When multiple handles share one query, `"always"` wins.
+   */
+  readonly listReread?: ListRereadPolicy
 }
 
 /**

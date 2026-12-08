@@ -14,7 +14,7 @@ it("confirms legacy removed-reference behaviour and offers typed null while the 
  const blocked = new Promise<void>(r => { release = r })
  let gone = false
  const mock = mockNetwork(async () => { if (gone) await blocked; return { data: catalog(gone ? [] : [widget("a", { RowVersion: 9 })]) } })
- const compiled = compile(schema, [`fragment DeleteRow on Widget @live { Name }`, `query Deletable { Widgets { Edges { Node { ...DeleteRow } } } }`], { versions: { Widget: "RowVersion" } })
+ const compiled = compile(schema, [`fragment DeleteRow on Widget @live { Name RowVersion }`, `query Deletable { Widgets { Edges { Node { ...DeleteRow } } } }`], { versions: { Widget: "RowVersion" } })
  const client = createClient({ network: mock.network, store: { ...clock.store, deletedRecords: "omit" }, live: { ...clock.live, artifacts: compiled.live, subscribe: streams.subscribe, connection: { state: () => "connected", subscribe: listener => streams.onReconnect(() => listener({ reconnected: true })) }, resyncJitterMs: 0, settleMs: false, debounceMs: 0, minRereadMs: 0, onDiagnostic: null } })
  const query = client.watchQuery<any>(compiled.operations.Deletable!, {})
  query.open(); await clock.tick()

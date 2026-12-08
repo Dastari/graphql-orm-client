@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.0-alpha.16 (2026-12-08)
+
+Install from the GitHub release archive:
+`pnpm add https://github.com/Dastari/graphql-orm-client/releases/download/v0.1.0-alpha.16/graphql-orm-client-0.1.0-alpha.16.tgz`.
+
+Regenerate (`graphql-orm-client generate`) to emit `OperationArtifact.listDeps` so list and count queries skip redundant HTTP re-reads on in-place `UPDATED` events (`#125`). No breaking changes; set `live: { listReread: "always" }` to restore the 0.1.0-alpha.15 behaviour where every event for a list type triggers a re-read.
+
+### Improved: skip automatic HTTP list/count re-reads on `UPDATED` events when no filter or sort field changed
+
+Previously, any `Changed` event on a type held by a list or count query scheduled an automatic HTTP re-read every `minRereadMs` (2000 ms), even for in-place `UPDATED` events changing a scalar (such as a heartbeat timestamp) that wasn't referenced by `Where` or `OrderBy` ([#125](https://github.com/Dastari/graphql-orm-client/issues/125)).
+
+- **Compiler (`OperationArtifact.listDeps`):** root list and connection fields whose arguments are limited to `Where`/`where`, `OrderBy`/`orderBy`/`Order`/`order`, and paging inputs now record their argument specs, `Where` logical combinators (`And`/`Or`/`Not` or camelCase), variable/schema defaults, and `@skip`/`@include` conditions. Aggregates, nested lists, `@follows` targets, and lists with custom arguments omit `listDeps` and continue to re-read unconditionally.
+- **Runtime (`live.listReread`, default `"affected"`):** on a non-propagated, full `UPDATED` event for an already-stored held record (not restored from persistence and with no active optimistic layers), list and count queries skip the HTTP re-read when every active field referenced by their resolved `Where` and `OrderBy` arguments was carried in the event and unchanged since the query's last clean read (while the record still patches in-place in the store). `CREATED`, `DELETED`, `PROPAGATED` (including `PROPAGATED` `UPDATED`), thin, unheld, uncarried filter/sort fields, relation filters, local mutations changing a filtered field, and legacy artifacts without `listDeps` continue to re-read.
+- **Per-query controls:** `watchQuery`, `loadQuery`, `useQuery`, and `usePagedQuery` now accept optional `minRereadMs` (shortest interval wins across shared handles) and `listReread: "affected" | "always"` (`"always"` wins across shared handles), and `LiveOptions` accepts `listReread: "affected" | "always"` (`"always"` restores the 0.1.0-alpha.15 behaviour globally).
+
 ## 0.1.0-alpha.15 (2026-12-07)
 
 Install from the GitHub release archive:

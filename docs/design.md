@@ -1289,9 +1289,27 @@ An un-narrowed stream costs the server a row-policy check per event per subscrib
 poll. Health reports `list-streams-disabled` or `list-key-required` and names the operation; with
 polling disabled it reports unavailable. Empty lists are `unconfirmed` until an event arrives.
 
-Every event of the type marks every open list query of that type stale. Unheld rows are never
-written to the store. Queries with neither a list of that type nor the changed record do not read.
-Stale, gap-recovery and confirming reads share `live.minRereadMs` (default 2000), including the
+Events of a list's type mark open list queries of that type stale, except when an in-place
+`UPDATED` event provably leaves the list's membership and order unchanged (`R45`, `#125`). For
+root list and connection fields whose arguments are limited to `Where`/`where`,
+`OrderBy`/`orderBy`/`Order`/`order`, and paging inputs, the compiler emits `OperationArtifact.listDeps`
+carrying those argument specs, `Where` logical combinator names (`And`/`Or`/`Not` or camelCase),
+variable/schema defaults, and `@skip`/`@include` conditions. On a non-propagated, full `UPDATED`
+event for an already-stored held record (when not restored from persistence and with no active
+optimistic layers), the live layer computes the scalar fields present before normalization, carried
+by the event, and unchanged afterwards. A list or count query skips its HTTP re-read only when every
+active field referenced in its resolved `Where` and `OrderBy` arguments is in that unchanged set and
+has not changed in the store since the query's last clean read (catching local mutations and
+concurrent writes). `CREATED`, `DELETED`, `PROPAGATED` (including `PROPAGATED` `UPDATED`), thin,
+unheld, uncarried filter/sort fields, relation filters, custom arguments, `@follows`, aggregates,
+nested lists, and legacy artifacts without `listDeps` always re-read. Set `live.listReread: "always"`
+to restore the 0.1.0-alpha.15 unconditional re-read behaviour globally; individual queries
+(`watchQuery`, `loadQuery`, `useQuery`, `usePagedQuery`) can also pass `listReread` (`"always"` wins
+across shared handles) and `minRereadMs` (shortest interval wins across shared handles). Unheld rows
+are never written to the store. Queries with neither a list of that type nor the changed record do
+not read.
+Stale, gap-recovery and confirming reads share `live.minRereadMs` (default 2000, overridable per
+query), including the
 inactive-query pause and single catch-up on return. A 100-event one-second burst produces two
 reads per query. Newly started list streams schedule a confirming read after `live.settleMs`;
 queries opening on an existing stream need none. With no subscribe acknowledgement this narrows
