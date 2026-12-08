@@ -100,24 +100,126 @@ function orderByUnaffected(
   return true
 }
 
-function listDepsUnaffected(
-  deps: readonly ListDependency[],
-  variables: Variables,
+function keyMatches(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if ((typeof a === "string" || typeof a === "number") && (typeof b === "string" || typeof b === "number")) {
+    return String(a) === String(b)
+  }
+  return false
+}
+
+function keyFilterExcludes(filter: unknown, eventVal: unknown): boolean {
+  if (!filter || typeof filter !== "object" || Array.isArray(filter)) return false
+  for (const [op, val] of Object.entries(filter as Record<string, unknown>)) {
+    if (val === null || val === undefined) continue
+    const lower = op.toLowerCase()
+    if (lower === "eq" && !keyMatches(val, eventVal)) return true
+    if ((lower === "inlist" || lower === "in") && Array.isArray(val) && !val.some((item) => keyMatches(item, eventVal))) return true
+  }
+  return false
+}
+
+/**
+ * True only when `whereValue` is guaranteed to reject a record with primary-key `keyValues`.
+ * Relies on graphql-orm's `Eq`/`eq` and `InList`/`inList`/`In`/`in` filter inputs plus `And`/`Or`.
+ */
+function whereExcludesRecord(
+  whereValue: unknown,
+  combinators: readonly string[] | undefined,
+  keyValues: Readonly<Record<string, unknown>>
+): boolean {
+  if (!whereValue || typeof whereValue !== "object" || Array.isArray(whereValue)) return false
+  for (const [key, entry] of Object.entries(whereValue as Record<string, unknown>)) {
+    if (entry === null || entry === undefined) continue
+    if (combinators?.includes(key)) {
+      const lower = key.toLowerCase()
+      if (lower === "and") {
+        const items = Array.isArray(entry) ? entry : [entry]
+        if (items.some((item) => whereExcludesRecord(item, combinators, keyValues))) return true
+      } else if (lower === "or" && Array.isArray(entry) && entry.length > 0) {
+        if (entry.every((item) => whereExcludesRecord(item, combinators, keyValues))) return true
+      }
+      continue
+    }
+    if (key in keyValues && keyFilterExcludes(entry, keyValues[key])) return true
+  }
+  return false
+}
+
+function groupByUnaffected(
+  value: unknown,
   unchangedFields: ReadonlySet<string>,
   store: Store,
   typename: string,
   lastReadPublish: number
 ): boolean {
+  if (value === null || value === undefined) return true
+  const entries = Array.isArray(value) ? value : [value]
+  for (const entry of entries) {
+    if (entry === null || entry === undefined) continue
+    if (typeof entry !== "string" || !fieldClean(entry, unchangedFields, store, typename, lastReadPublish)) return false
+  }
+  return true
+}
+
+function metricsUnaffected(
+  value: unknown,
+  unchangedFields: ReadonlySet<string>,
+  store: Store,
+  typename: string,
+  lastReadPublish: number
+): boolean {
+  if (!Array.isArray(value)) return false
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false
+    let hasOperator = false
+    for (const [key, val] of Object.entries(entry as Record<string, unknown>)) {
+      const lower = key.toLowerCase()
+      if (lower === "operator") {
+        if (typeof val !== "string") return false
+        hasOperator = true
+      } else if (lower === "field") {
+        if (val === null || val === undefined) continue
+        if (typeof val !== "string" || !fieldClean(val, unchangedFields, store, typename, lastReadPublish)) return false
+      } else if (val !== null && val !== undefined) {
+        return false
+      }
+    }
+    if (!hasOperator) return false
+  }
+  return true
+}
+
+function listDepsUnaffected(
+  deps: readonly ListDependency[],
+  variables: Variables,
+  detail: LiveEventDetail | undefined,
+  store: Store,
+  typename: string,
+  lastReadPublish: number | null
+): boolean {
+  const keyValues = detail?.keyValues
+  const unchangedFields = detail?.unchangedFields
   for (const dep of deps) {
     if (!included(dep.conditions, variables)) continue
     const effective = dep.defaults ? mergeDefaults(variables, dep.defaults) : variables
-    if (dep.where) {
-      const value = resolveArgument(dep.where, effective)
-      if (!whereUnaffected(value, dep.combinators, unchangedFields, store, typename, lastReadPublish)) return false
+    const whereVal = dep.where ? resolveArgument(dep.where, effective) : undefined
+    if (keyValues && whereVal !== undefined && whereExcludesRecord(whereVal, dep.combinators, keyValues)) {
+      continue
     }
+    if (!unchangedFields || lastReadPublish === null) return false
+    if (whereVal !== undefined && !whereUnaffected(whereVal, dep.combinators, unchangedFields, store, typename, lastReadPublish)) return false
     if (dep.orderBy) {
       const value = resolveArgument(dep.orderBy, effective)
       if (!orderByUnaffected(value, unchangedFields, store, typename, lastReadPublish)) return false
+    }
+    if (dep.groupBy) {
+      const value = resolveArgument(dep.groupBy, effective)
+      if (!groupByUnaffected(value, unchangedFields, store, typename, lastReadPublish)) return false
+    }
+    if (dep.metrics) {
+      const value = resolveArgument(dep.metrics, effective)
+      if (!metricsUnaffected(value, unchangedFields, store, typename, lastReadPublish)) return false
     }
   }
   return true
@@ -668,8 +770,8 @@ export class QueryResource<T> implements WatchedQuery<T> {
     if (this.artifact.lists?.includes(typename) !== true) return false
     if (this.effectiveListReread() === "always") return true
     const deps = this.artifact.listDeps?.[typename]
-    if (!deps || !detail?.unchangedFields || this.lastReadPublish === null) return true
-    return !listDepsUnaffected(deps, this.variables, detail.unchangedFields, this.client.store, typename, this.lastReadPublish)
+    if (!deps) return true
+    return !listDepsUnaffected(deps, this.variables, detail, this.client.store, typename, this.lastReadPublish)
   }
 
   private watch(snapshot: Snapshot<T>): void {

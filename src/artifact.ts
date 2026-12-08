@@ -194,19 +194,24 @@ export interface FragmentArtifact<TData = unknown, TName extends string = string
 }
 
 /**
- * Filter and sort argument metadata for one root list/connection field on a query, used to skip
- * automatic HTTP list re-reads on in-place `UPDATED` events when no referenced field changed.
+ * Filter, sort, and aggregate argument metadata for one root list, connection, or aggregate field
+ * on a query, used to skip automatic HTTP re-reads on `UPDATED` events when the event cannot
+ * affect the query's result.
  */
 export interface ListDependency {
-  /** `Where`/`where` argument spec from the list field, when passed or defaulted in the schema. */
+  /** `Where`/`where` argument spec from the root field, when passed or defaulted in the schema. */
   readonly where?: ArgumentSpec
   /** `OrderBy`/`orderBy`/`Order`/`order` argument spec from the list field, when passed or defaulted. */
   readonly orderBy?: ArgumentSpec
+  /** `GroupBy`/`groupBy` argument spec on an aggregate root, when passed or defaulted. */
+  readonly groupBy?: ArgumentSpec
+  /** `Metrics`/`metrics` argument spec on an aggregate root, when passed or defaulted. */
+  readonly metrics?: ArgumentSpec
   /** Self-referential logical combinator keys on the `Where` input type (e.g. `And`, `Not`, `Or`). */
   readonly combinators?: readonly string[]
-  /** Operation variable defaults for variables referenced in `where` or `orderBy`. */
+  /** Operation variable defaults for variables referenced in `where`, `orderBy`, `groupBy`, or `metrics`. */
   readonly defaults?: Readonly<Record<string, unknown>>
-  /** `@skip`/`@include` conditions governing the root list selection, when present. */
+  /** `@skip`/`@include` conditions governing the root selection, when present. */
   readonly conditions?: readonly SelectionCondition[]
 }
 

@@ -483,17 +483,25 @@ with `TS6196`. When neither `liveField` nor `clientMetadata` names a subscriptio
 and a camelCase `<type>Changed` schema compiles `@live`, `@follows`, and `strict.fragmentNotLive` without manual `liveField` or
 `clientMetadata`. *Built.*
 
-**R45. Skip automatic HTTP list/count re-reads on in-place `UPDATED` events when no filter or sort field changed, with per-query re-read controls** ([#125](https://github.com/Dastari/graphql-orm-client/issues/125)).
-A list or count query on a `@live` type does not send repeated HTTP re-reads on `UPDATED` events that patch an already-held record
-in-place when every field referenced by the query's `Where` and `OrderBy` arguments was carried in the event and unchanged since the
-query's last read. `CREATED`, `DELETED`, `PROPAGATED` (including `PROPAGATED` `UPDATED`), thin, unheld, uncarried filter/sort fields,
-relation filters, custom arguments, `@follows`, aggregates, nested lists, optimistic layers, restored records, and legacy artifacts
-continue to re-read conservatively. `live.listReread: "always"` restores the earlier unconditional behaviour globally; individual queries
-(`watchQuery`, `loadQuery`, `useQuery`, `usePagedQuery`) can also configure per-query `minRereadMs` and `listReread`.
-*Acceptance:* frequent non-filter/non-sort scalar `UPDATED` heartbeats patch held records in-place with zero HTTP re-reads on lists and
-filtered count queries; modifying a filtered or sorted field (via event or local mutation), `CREATED`, `DELETED`, `PROPAGATED`, thin, or
-unheld events trigger re-reads; `live.listReread: "always"` and per-query `minRereadMs` / `listReread` work across shared handles and
-React hooks. *Built.*
+**R45. Skip automatic HTTP list/count re-reads on `UPDATED` events when no filter, sort, or aggregate field changed, with per-query re-read controls** ([#125](https://github.com/Dastari/graphql-orm-client/issues/125), [#127](https://github.com/Dastari/graphql-orm-client/issues/127)).
+A list, count, or grouped aggregate query on a `@live` type does not send repeated HTTP re-reads on events that cannot affect its
+result:
+- Primary-key `Where` filters (`Eq`/`eq`, `InList`/`inList`/`In`/`in`, plus `And`/`Or` and composite keys) skip re-reads immediately
+  whenever an event's key values cannot match the filter, without needing a prior stored snapshot.
+- Full, non-propagated `UPDATED` events for held records (via the store) and unheld records on active list streams (via a bounded per-type
+  LRU cache of last-seen carried scalars, cleared on reconnect/restart/close/disposal and never written to the store) skip HTTP re-reads
+  when every active field referenced by the query's `Where`, `OrderBy`, `GroupBy`, and `Metrics` arguments was carried and unchanged since
+  the query's last clean read.
+- `CREATED`, `DELETED`, `PROPAGATED` (including `PROPAGATED` `UPDATED`), thin, unseen unheld events (first occurrence), uncarried
+  filter/sort/group/metric fields, relation filters, custom arguments, `@follows`, aggregates without explicit `Metrics`, nested lists,
+  optimistic layers, restored records, and legacy artifacts continue to re-read conservatively.
+- `live.listReread: "always"` restores the earlier unconditional behaviour globally; individual queries (`watchQuery`, `loadQuery`,
+  `useQuery`, `usePagedQuery`) can also configure per-query `minRereadMs` and `listReread`.
+*Acceptance:* frequent non-filter/non-sort scalar `UPDATED` heartbeats patch held records in-place and cache unheld records in the bounded
+LRU with zero repeated HTTP re-reads on lists, count-only breakdowns, paginated lists, and grouped aggregates; primary-key `Where` filters
+skip non-matching keys even on `CREATED`/`DELETED`/unheld events; modifying a filtered, sorted, grouped, or aggregated field (via event or
+local mutation), `CREATED`, `DELETED`, `PROPAGATED`, thin, or unseen unheld events trigger re-reads; `live.listReread: "always"` and
+per-query `minRereadMs` / `listReread` work across shared handles and React hooks. *Built.*
 
 ## 4. Proving it
 

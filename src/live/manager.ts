@@ -1,7 +1,7 @@
 import type { LiveArtifact } from "../artifact.js"
 import type { LiveSocketState } from "../health.js"
 import type { Store } from "../store/store.js"
-import { processLiveEvent } from "./event.js"
+import { processLiveEvent, type UnheldCache } from "./event.js"
 import { createBurstTracker } from "./burst.js"
 import {
   REPLAY_RESET,
@@ -91,6 +91,7 @@ export class LiveManager {
     const restarts = new Map<string, RestartState>()
     const refused = new Map<string, RefusedEntry>()
     const cursors = new Map<string, string>()
+    const unheldSeen: UnheldCache = new Map()
     const confirmations = new Set<string>()
     const burst = createBurstTracker(options, holders, lists, resync, onChange)
 
@@ -119,7 +120,10 @@ export class LiveManager {
       const stop = active.subscriptions.get(key)
       active.subscriptions.delete(key)
       active.coverage.delete(key)
-      if (typename) cursors.delete(cursorKeyOf(typename, key))
+      if (typename) {
+        cursors.delete(cursorKeyOf(typename, key))
+        if (key === "all" || key === "thin:all") unheldSeen.delete(typename)
+      }
       stop?.()
     }
     const stopAll = (active: ActiveType) => {
@@ -168,6 +172,7 @@ export class LiveManager {
       }
       for (const active of activeMap.values()) stopAll(active)
       cursors.clear()
+      unheldSeen.clear()
       onRefusalChange()
       onChange()
     }
@@ -194,6 +199,7 @@ export class LiveManager {
     const ended = (artifact: LiveArtifact, identity: string, reason: LiveEndReason, code: string | null): void => {
       if (disposed) return
       const { typename } = artifact
+      unheldSeen.delete(typename)
       const state = restartState(typename)
       const at = now()
       state.lastEnd = { reason, code, at }
@@ -294,7 +300,8 @@ export class LiveManager {
                   if (!started) burst.note(typename)
                 },
                 (h, t, s, f, d) => this.onEvent(h, t, s, f, d),
-                (cursor) => cursors.set(cursorKey, cursor)
+                (cursor) => cursors.set(cursorKey, cursor),
+                unheldSeen
               )
             },
             error: (failure) => {
@@ -325,6 +332,7 @@ export class LiveManager {
         const active: ActiveType = activeMap.get(typename) ?? { subscriptions: new Map(), overflow: 0, chunks: [], coverage: new Map(), transition: null }
         activeMap.set(typename, active)
         const list = listHoldersOf(lists, typename).length > 0 && listReason(typename) === null
+        if (!list) unheldSeen.delete(typename)
         const wanted = planWantedStreams(store, artifact, active, ids, list, thin.has(typename), options)
         if (!ids.length && !list) {
           for (const ck of cursors.keys()) if (ck.startsWith(cursorKeyOf(typename, ""))) cursors.delete(ck)
@@ -414,6 +422,7 @@ export class LiveManager {
             stopAll(active!)
             if (reconcile(typename)) replayed.add(typename)
           }
+          for (const { typename } of artifactList) if (!replayed.has(typename)) unheldSeen.delete(typename)
           const affected = new Set([...holders.keys(), ...lists.keys()].filter((h) =>
             [...(holders.get(h)?.keys() ?? []), ...(lists.get(h) ?? [])].some((t) => !replayed.has(t))
           ))
@@ -513,6 +522,7 @@ export class LiveManager {
         for (const active of activeMap.values()) stopAll(active)
         activeMap.clear()
         cursors.clear()
+        unheldSeen.clear()
         holders.clear()
         lists.clear()
       },

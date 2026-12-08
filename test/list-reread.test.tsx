@@ -6,6 +6,7 @@ import { createClient, readFragment } from "../src/client.js"
 import type { ListRereadPolicy } from "../src/index.js"
 import { compile } from "../src/compiler/index.js"
 import { inspect } from "../src/inspector.js"
+import { MAX_UNHELD_PER_TYPE, processLiveEvent, type UnheldCache } from "../src/live/event.js"
 import { encodeNodeId } from "../src/node-id.js"
 import { ClientProvider, usePagedQuery, useQuery } from "../src/react/index.js"
 import { createMockNetwork, createMockStreams, createTestClock } from "../src/test/index.js"
@@ -17,7 +18,10 @@ const schema = buildSchema(`
   enum LegacyOrderField { NAME STATUS }
   enum ChangeAction { CREATED UPDATED DELETED }
   enum ChangeKind { DIRECT PROPAGATED }
-  input StringFilter { Eq: String }
+  enum ItemAggregateField { Id Name Status Priority Archived Hidden HeartbeatAt Units }
+  enum AggregateOperator { COUNT SUM AVG MIN MAX }
+  input ItemAggregateMetricInput { Operator: AggregateOperator! Field: ItemAggregateField }
+  input StringFilter { Eq: String InList: [String!] }
   input BooleanFilter { Eq: Boolean }
   input ItemKeyInput { Id: ID! }
   input VendorWhereInput { Name: StringFilter }
@@ -47,6 +51,7 @@ const schema = buildSchema(`
     Archived: Boolean!
     Hidden: String!
     HeartbeatAt: String!
+    Units: Int!
     RecordVersion: Int!
     Vendor: Vendor
   }
@@ -60,7 +65,7 @@ const schema = buildSchema(`
     ItemsDefaultWhere(Where: ItemWhereInput = { Status: { Eq: "OPEN" } }, Page: KeysetPageInput): ItemConnection!
     ItemsLegacyOrder(OrderBy: [LegacyOrderInput!], Page: KeysetPageInput): ItemConnection!
     ItemsSearch(Search: String, Where: ItemWhereInput, Page: KeysetPageInput): ItemConnection!
-    ItemsAggregate(Where: ItemWhereInput): [ItemAggregateRow!]!
+    ItemsAggregate(Where: ItemWhereInput, GroupBy: [ItemAggregateField!], Metrics: [ItemAggregateMetricInput!], GroupLimit: Int): [ItemAggregateRow!]!
     Vendor(Id: ID!): Vendor
     Item(Id: ID!): Item
   }
@@ -79,7 +84,7 @@ const schema = buildSchema(`
 `)
 
 const sources = [
-  `fragment ItemRow on Item @live { Name Status Priority Archived HeartbeatAt }`,
+  `fragment ItemRow on Item @live { Name Status Priority Archived HeartbeatAt Units }`,
   `fragment ItemWithVendor on Item @live { Name Status HeartbeatAt Vendor { Name } }`,
   `query ListItems($Where: ItemWhereInput, $OrderBy: [ItemOrderByInput!], $Page: KeysetPageInput) {
     Items(Where: $Where, OrderBy: $OrderBy, Page: $Page) @connection(key: "items") {
@@ -129,6 +134,13 @@ const sources = [
   `query AggregateItems($Where: ItemWhereInput) {
     ItemsAggregate(Where: $Where) { Groups Metrics }
   }`,
+  `query GroupedAggregateItems($Where: ItemWhereInput, $GroupBy: [ItemAggregateField!], $Metrics: [ItemAggregateMetricInput!]) {
+    ItemsAggregate(Where: $Where, GroupBy: $GroupBy, Metrics: $Metrics, GroupLimit: 50) { Groups Metrics }
+  }`,
+  `query ItemBreakdown($A: ItemWhereInput, $B: ItemWhereInput) {
+    A: Items(Where: $A, Page: { limit: 1, includeTotalCount: true }) { PageInfo { TotalCount } }
+    B: Items(Where: $B, Page: { limit: 1, includeTotalCount: true }) { PageInfo { TotalCount } }
+  }`,
   `query NestedItems($Id: ID!) {
     Vendor(Id: $Id) { Name Items { ...ItemRow } }
   }`,
@@ -155,6 +167,7 @@ interface ItemRecord {
   Archived: boolean
   Hidden: string
   HeartbeatAt: string
+  Units: number
   RecordVersion: number
 }
 
@@ -169,6 +182,7 @@ function makeItem(id: string, overrides: Partial<ItemRecord> = {}): Record<strin
     Archived: false,
     Hidden: "v1",
     HeartbeatAt: "2026-12-08T00:00:00Z",
+    Units: 1,
     RecordVersion: 1,
     Vendor: { __typename: "Vendor", NodeId: encodeNodeId("Vendor", ["v1"]), Id: "v1", Name: "Acme" },
     ...overrides,
@@ -196,6 +210,7 @@ function makeHarness(options: { listReread?: ListRereadPolicy; minRereadMs?: num
     for (const field of ["Id", "Name", "Status", "Priority", "Archived", "Hidden"]) {
       const f = where[field]
       if (f?.Eq !== undefined && item[field] !== f.Eq) return false
+      if (Array.isArray(f?.InList) && !f.InList.includes(item[field])) return false
     }
     return true
   }
@@ -240,8 +255,17 @@ function makeHarness(options: { listReread?: ListRereadPolicy; minRereadMs?: num
         records.set(id, updated)
         return { data: { UpdateItem: updated } }
       }
-      if (request.name === "AggregateItems") {
-        return { data: { ItemsAggregate: [{ __typename: "ItemAggregateRow", Groups: [], Metrics: [String(records.size)] }] } }
+      if (request.name === "AggregateItems" || request.name === "GroupedAggregateItems") {
+        const filtered = [...records.values()].filter((item) => filterMatches(item, request.variables.Where))
+        return { data: { ItemsAggregate: [{ __typename: "ItemAggregateRow", Groups: [], Metrics: [String(filtered.length)] }] } }
+      }
+      if (request.name === "ItemBreakdown") {
+        return {
+          data: {
+            A: connectionFor(request.variables.A),
+            B: connectionFor(request.variables.B),
+          },
+        }
       }
       if (request.name === "NestedItems") {
         return { data: { Vendor: { __typename: "Vendor", NodeId: encodeNodeId("Vendor", ["v1"]), Id: "v1", Name: "Acme", Items: [...records.values()] } } }
@@ -264,10 +288,11 @@ function makeHarness(options: { listReread?: ListRereadPolicy; minRereadMs?: num
     network,
     store: { ...clock.store, retainMs: 50 },
     polling: clock.polling,
-    live: {
+      live: {
       ...clock.live,
       artifacts: compiled.live,
       subscribe: streams.subscribe,
+      connection: { state: () => "connected", subscribe: (listener) => streams.onReconnect(() => listener({ reconnected: true })) },
       debounceMs: 0,
       settleMs: false,
       resyncJitterMs: 0,
@@ -821,6 +846,309 @@ describe("list re-read filtering on UPDATED events (#125)", () => {
     expect(h.reads("PagedItems")).toBe(2)
     await act(async () => { await h.clock.tick(3000) })
     expect(h.reads("PagedItems")).toBe(3)
+
+    h.client.dispose()
+  })
+
+  it("skips re-reads on primary-key Where filters (Eq, InList, And, Or, count-only, composite keys) when another key changes (#127)", async () => {
+    const h = makeHarness()
+    const byId = h.client.watchQuery<any>(compiled.operations.ListItems!, { Where: { Id: { Eq: "i1" } }, Page: { limit: 1 } })
+    const byIds = h.client.watchQuery<any>(compiled.operations.ListItems!, { Where: { Id: { InList: ["i1", "i3"] } }, Page: { limit: 10 } })
+    const byAnd = h.client.watchQuery<any>(compiled.operations.ListItems!, { Where: { And: [{ Id: { Eq: "i1" } }, { Hidden: { Eq: "v1" } }] }, Page: { limit: 1 } })
+    const byOr = h.client.watchQuery<any>(compiled.operations.ListItems!, { Where: { Or: [{ Id: { Eq: "i1" } }, { Id: { Eq: "i3" } }] }, Page: { limit: 10 } })
+    // Count-only query has no Item in operation.keys, yet primary-key exclusion still works.
+    const countById = h.client.watchQuery<any>(compiled.operations.CountItems!, { Where: { Id: { Eq: "i1" } } })
+    const alwaysById = h.client.watchQuery<any>(compiled.operations.CountItems!, { Where: { Id: { Eq: "i1" } } }, { listReread: "always" })
+    byId.open(); byIds.open(); byAnd.open(); byOr.open(); countById.open()
+    await h.clock.tick()
+    expect(compiled.operations.CountItems!.keys.Item).toBeUndefined()
+    expect(h.reads("ListItems")).toBe(4)
+    expect(h.reads("CountItems")).toBe(1)
+
+    // Events for i2 (unheld, CREATED, UPDATED, DELETED, PROPAGATED) cannot match Id = i1 or InList [i1, i3].
+    const i2 = makeItem("i2", { Status: "OPEN", HeartbeatAt: "t2", RecordVersion: 2 })
+    h.emit(i2, { action: "UPDATED" })
+    h.emit(i2, { action: "CREATED" })
+    h.emit(i2, { action: "DELETED" })
+    h.emit(i2, { action: "UPDATED", changeKind: "PROPAGATED" })
+    await h.clock.tick(2500)
+    expect(h.reads("ListItems")).toBe(4)
+    expect(h.reads("CountItems")).toBe(1)
+
+    // CREATED for i3 matches byIds and byOr (not byId, byAnd, countById).
+    const i3 = makeItem("i3", { Status: "OPEN" })
+    h.records.set("i3", i3)
+    h.emit(i3, { action: "CREATED" })
+    await h.clock.tick(2500)
+    expect(h.reads("ListItems")).toBe(6)
+    expect(h.reads("CountItems")).toBe(1)
+
+    // listReread: "always" overrides primary-key skipping.
+    alwaysById.open()
+    await h.clock.tick()
+    const beforeAlways = h.reads("CountItems")
+    h.emit(makeItem("i9", { Status: "OPEN" }), { action: "CREATED" })
+    await h.clock.tick(2500)
+    expect(h.reads("CountItems")).toBe(beforeAlways + 1)
+    h.client.dispose()
+
+    // Composite primary key (Site, Name)
+    const compSchema = buildSchema(`
+      input StringFilter { Eq: String InList: [String!] }
+      input SlotKeyInput { Site: String! Name: String! }
+      input SlotWhereInput { Site: StringFilter Name: StringFilter }
+      input PageInput { limit: Int }
+      type Slot { Site: String! Name: String! State: String! }
+      type PageInfo { TotalCount: Int! }
+      type SlotEdge { Node: Slot! }
+      type SlotConnection { Edges: [SlotEdge!]! PageInfo: PageInfo! }
+      type Query { Slots(Where: SlotWhereInput, Page: PageInput): SlotConnection! }
+      type Subscription { SlotChanged(Keys: [SlotKeyInput!]): SlotEvent! }
+      type SlotEvent { Action: String! Slot: Slot }
+    `)
+    const cc = compile(compSchema, [
+      `fragment SlotRow on Slot @live { State }`,
+      `query SlotByKey($Site: String!, $Name: String!) { Slots(Where: { Site: { Eq: $Site }, Name: { Eq: $Name } }, Page: { limit: 1 }) { PageInfo { TotalCount } } }`,
+    ])
+    const clock = createTestClock()
+    const streams = createMockStreams()
+    let compReads = 0
+    const compClient = createClient({
+      network: createMockNetwork({ respond: () => { compReads++; return { data: { Slots: { __typename: "SlotConnection", PageInfo: { __typename: "PageInfo", TotalCount: 1 } } } } } }),
+      store: clock.store,
+      live: { ...clock.live, artifacts: cc.live, subscribe: streams.subscribe, debounceMs: 0, settleMs: false, onDiagnostic: null },
+    })
+    const sq = compClient.watchQuery(cc.operations.SlotByKey!, { Site: "east", Name: "a1" })
+    sq.open(); await clock.tick()
+    expect(compReads).toBe(1)
+    streams.one("LiveSlot").next({ data: { SlotChanged: { __typename: "SlotEvent", Action: "CREATED", Slot: { __typename: "Slot", Site: "west", Name: "a1", State: "up" } } } })
+    streams.one("LiveSlot").next({ data: { SlotChanged: { __typename: "SlotEvent", Action: "CREATED", Slot: { __typename: "Slot", Site: "east", Name: "b2", State: "up" } } } })
+    await clock.tick(2500)
+    expect(compReads).toBe(1)
+    streams.one("LiveSlot").next({ data: { SlotChanged: { __typename: "SlotEvent", Action: "CREATED", Slot: { __typename: "Slot", Site: "east", Name: "a1", State: "up" } } } })
+    await clock.tick(2500)
+    expect(compReads).toBe(2)
+    compClient.dispose()
+  })
+
+  it("avoids repeated HTTP re-reads on unheld UPDATED heartbeats for count-only and paginated queries while staying sound on transitions and lifecycle (#127)", async () => {
+    const h = makeHarness({
+      items: [
+        makeItem("i1", { Name: "Alpha", Status: "OPEN", Priority: "HIGH" }),
+        makeItem("i200", { Name: "Zeta", Status: "CLOSED", Priority: "NORMAL" }),
+      ],
+    })
+    // Count-only breakdown holds 0 @live records; paginated filtered list holds only i1 (OPEN), NOT i200 (CLOSED).
+    const breakdown = h.client.watchQuery<any>(compiled.operations.ItemBreakdown!, {
+      A: { Status: { Eq: "OPEN" } },
+      B: { Status: { Eq: "CLOSED" } },
+    })
+    const openPage = h.client.watchQuery<any>(compiled.operations.ListItems!, {
+      Where: { Status: { Eq: "OPEN" } },
+      OrderBy: [{ Name: "ASC" }],
+      Page: { limit: 10 },
+    })
+    breakdown.open()
+    openPage.open()
+    await h.clock.tick()
+    expect(h.reads("ItemBreakdown")).toBe(1)
+    expect(h.reads("ListItems")).toBe(1)
+
+    // Unheld i200 heartbeat #1: never seen before -> re-reads once, caches in unheldSeen (never stored in Store!).
+    const hb1 = makeItem("i200", { Name: "Zeta", Status: "CLOSED", Priority: "NORMAL", HeartbeatAt: "t1", RecordVersion: 2 })
+    h.records.set("i200", hb1)
+    h.emit(hb1)
+    await h.clock.tick(2500)
+    expect(h.reads("ItemBreakdown")).toBe(2)
+    expect(h.reads("ListItems")).toBe(2)
+    expect(h.client.store.get(encodeNodeId("Item", ["i200"]))).toBeUndefined()
+
+    // Unheld i200 heartbeats #2..#6: Status & Name unchanged -> ZERO HTTP re-reads!
+    for (let v = 3; v <= 7; v++) {
+      const hb = makeItem("i200", { Name: "Zeta", Status: "CLOSED", Priority: "NORMAL", HeartbeatAt: `t${v}`, RecordVersion: v })
+      h.records.set("i200", hb)
+      h.emit(hb)
+      await h.clock.tick(2500)
+    }
+    expect(h.reads("ItemBreakdown")).toBe(2)
+    expect(h.reads("ListItems")).toBe(2)
+
+    // Older out-of-order version on unheld i200 does not poison cached snapshot; newer unchanged heartbeat still skips.
+    h.emit(makeItem("i200", { Name: "Zeta", Status: "CLOSED", Priority: "NORMAL", HeartbeatAt: "t1", RecordVersion: 1 }))
+    await h.clock.tick(2500)
+    expect(h.reads("ItemBreakdown")).toBe(2)
+
+    // CREATED on unheld i300 triggers 1 re-read AND seeds unheldSeen so its next heartbeat skips!
+    const created300 = makeItem("i300", { Name: "Omega", Status: "CLOSED", HeartbeatAt: "t1", RecordVersion: 1 })
+    h.records.set("i300", created300)
+    h.emit(created300, { action: "CREATED" })
+    await h.clock.tick(2500)
+    expect(h.reads("ItemBreakdown")).toBe(3)
+    expect(h.reads("ListItems")).toBe(3)
+    expect(breakdown.getState().data.B.PageInfo.TotalCount).toBe(2)
+
+    const hb300 = makeItem("i300", { Name: "Omega", Status: "CLOSED", HeartbeatAt: "t2", RecordVersion: 2 })
+    h.records.set("i300", hb300)
+    h.emit(hb300)
+    await h.clock.tick(2500)
+    expect(h.reads("ItemBreakdown")).toBe(3)
+    expect(h.reads("ListItems")).toBe(3)
+
+    // Unheld i300 transitions Status CLOSED -> OPEN: triggers re-read for BOTH breakdown and openPage!
+    const opened300 = makeItem("i300", { Name: "Omega", Status: "OPEN", HeartbeatAt: "t3", RecordVersion: 3 })
+    h.records.set("i300", opened300)
+    h.emit(opened300)
+    await h.clock.tick(2500)
+    expect(h.reads("ItemBreakdown")).toBe(4)
+    expect(h.reads("ListItems")).toBe(4)
+    expect(breakdown.getState().data.A.PageInfo.TotalCount).toBe(2)
+    expect(breakdown.getState().data.B.PageInfo.TotalCount).toBe(1)
+
+    // Reconnect clears unheldSeen, so after reconnect the first unheld event on i200 re-reads conservatively once, then skips again.
+    h.streams.reconnect()
+    await h.clock.tick(2500)
+    const afterReconnect = h.reads("ItemBreakdown")
+    const hbAfter = makeItem("i200", { Name: "Zeta", Status: "CLOSED", HeartbeatAt: "t9", RecordVersion: 9 })
+    h.records.set("i200", hbAfter)
+    h.emit(hbAfter)
+    await h.clock.tick(2500)
+    expect(h.reads("ItemBreakdown")).toBe(afterReconnect + 1)
+
+    const hbAfter2 = makeItem("i200", { Name: "Zeta", Status: "CLOSED", HeartbeatAt: "t10", RecordVersion: 10 })
+    h.records.set("i200", hbAfter2)
+    h.emit(hbAfter2)
+    await h.clock.tick(2500)
+    expect(h.reads("ItemBreakdown")).toBe(afterReconnect + 1)
+
+    h.client.dispose()
+  })
+
+  it("emits listDeps for grouped aggregates with explicit Metrics and skips unchanged-field UPDATED heartbeats (#127)", async () => {
+    expect(compiled.operations.GroupedAggregateItems!.listDeps?.Item).toHaveLength(1)
+    expect(compiled.operations.GroupedAggregateItems!.listDeps!.Item![0]!.groupBy).toBeDefined()
+    expect(compiled.operations.GroupedAggregateItems!.listDeps!.Item![0]!.metrics).toBeDefined()
+    // Aggregate without explicit Metrics remains conservative (no listDeps).
+    expect(compiled.operations.AggregateItems!.listDeps).toBeUndefined()
+
+    const h = makeHarness()
+    const agg = h.client.watchQuery<any>(compiled.operations.GroupedAggregateItems!, {
+      Where: { Status: { Eq: "OPEN" } },
+      GroupBy: ["Priority"],
+      Metrics: [{ Operator: "COUNT" }, { Operator: "SUM", Field: "Units" }],
+    })
+    const aggCountOnly = h.client.watchQuery<any>(compiled.operations.GroupedAggregateItems!, {
+      Where: { Id: { Eq: "i1" } },
+      GroupBy: [],
+      Metrics: [{ Operator: "COUNT" }],
+    })
+    const aggUncarried = h.client.watchQuery<any>(compiled.operations.GroupedAggregateItems!, {
+      GroupBy: [],
+      Metrics: [{ Operator: "SUM", Field: "Hidden" }],
+    })
+    agg.open()
+    aggCountOnly.open()
+    aggUncarried.open()
+    await h.clock.tick()
+    expect(h.reads("GroupedAggregateItems")).toBe(3)
+
+    // First unheld event for i1 seeds unheldSeen (agg & aggCountOnly & aggUncarried re-read once; aggCountOnly matches Id=i1).
+    const hb1 = makeItem("i1", { Name: "Alpha", Status: "OPEN", Priority: "HIGH", Units: 1, HeartbeatAt: "t1", RecordVersion: 2 })
+    h.records.set("i1", hb1)
+    h.emit(hb1)
+    await h.clock.tick(2500)
+    expect(h.reads("GroupedAggregateItems")).toBe(6)
+
+    // Heartbeat #2 on i1 (only HeartbeatAt changed): agg and aggCountOnly SKIP; aggUncarried (Hidden not carried) re-reads!
+    const hb2 = makeItem("i1", { Name: "Alpha", Status: "OPEN", Priority: "HIGH", Units: 1, HeartbeatAt: "t2", RecordVersion: 3 })
+    h.records.set("i1", hb2)
+    h.emit(hb2)
+    await h.clock.tick(2500)
+    expect(h.reads("GroupedAggregateItems")).toBe(7)
+
+    // Event for i2: aggCountOnly (Where: { Id: { Eq: "i1" } }) skips even on CREATED; agg and aggUncarried re-read!
+    const created2 = makeItem("i2", { Status: "OPEN", Priority: "NORMAL", Units: 5, RecordVersion: 2 })
+    h.emit(created2, { action: "CREATED" })
+    await h.clock.tick(2500)
+    expect(h.reads("GroupedAggregateItems")).toBe(9)
+
+    // Changing Units on i1 triggers agg (SUM(Units)) + aggUncarried, NOT aggCountOnly (COUNT only)!
+    const unitsChanged = makeItem("i1", { Name: "Alpha", Status: "OPEN", Priority: "HIGH", Units: 10, HeartbeatAt: "t3", RecordVersion: 4 })
+    h.records.set("i1", unitsChanged)
+    h.emit(unitsChanged)
+    await h.clock.tick(2500)
+    expect(h.reads("GroupedAggregateItems")).toBe(11)
+
+    // Changing Priority (GroupBy) on i1 triggers agg + aggUncarried, NOT aggCountOnly!
+    const prioChanged = makeItem("i1", { Name: "Alpha", Status: "OPEN", Priority: "LOW", Units: 10, HeartbeatAt: "t4", RecordVersion: 5 })
+    h.records.set("i1", prioChanged)
+    h.emit(prioChanged)
+    await h.clock.tick(2500)
+    expect(h.reads("GroupedAggregateItems")).toBe(13)
+
+    h.client.dispose()
+  })
+
+  it("bounds unheld shadow cache to MAX_UNHELD_PER_TYPE (LRU) and clears stale entries on held transitions (#127)", async () => {
+    const h = makeHarness()
+    const cache: UnheldCache = new Map()
+    const lists = new Map<string, readonly string[]>([["q", ["Item"]]])
+    const emptyHolders = new Map()
+    const events: { unchanged?: ReadonlySet<string> }[] = []
+    for (let i = 0; i < MAX_UNHELD_PER_TYPE + 5; i++) {
+      processLiveEvent(
+        h.client.store,
+        compiled.live.Item!,
+        { data: { ItemChanged: { __typename: "ItemChangedEvent", Action: "UPDATED", ChangeKind: "DIRECT", Id: `u${i}`, Item: makeItem(`u${i}`) } } },
+        {},
+        compiled.live.Item!.operation.keys,
+        false,
+        emptyHolders,
+        lists,
+        () => {},
+        (_h, _t, _s, _f, detail) => { events.push({ unchanged: detail?.unchangedFields }) },
+        undefined,
+        cache
+      )
+    }
+    expect(cache.get("Item")!.size).toBe(MAX_UNHELD_PER_TYPE)
+    expect(cache.get("Item")!.has(encodeNodeId("Item", ["u0"]))).toBe(false)
+    expect(cache.get("Item")!.has(encodeNodeId("Item", [`u${MAX_UNHELD_PER_TYPE + 4}`]))).toBe(true)
+
+    // Evicted u0 misses safely (unchangedFields undefined), while retained recent uN hits.
+    events.length = 0
+    for (const id of ["u0", `u${MAX_UNHELD_PER_TYPE + 4}`]) {
+      processLiveEvent(
+        h.client.store,
+        compiled.live.Item!,
+        { data: { ItemChanged: { __typename: "ItemChangedEvent", Action: "UPDATED", ChangeKind: "DIRECT", Id: id, Item: makeItem(id, { HeartbeatAt: "t2", RecordVersion: 2 }) } } },
+        {},
+        compiled.live.Item!.operation.keys,
+        false,
+        emptyHolders,
+        lists,
+        () => {},
+        (_h, _t, _s, _f, detail) => { events.push({ unchanged: detail?.unchangedFields }) },
+        undefined,
+        cache
+      )
+    }
+    expect(events[0]!.unchanged).toBeUndefined()
+    expect(events[1]!.unchanged?.has("Status")).toBe(true)
+
+    // Transition held -> unheld: when listAll closes while countOpen stays open, i1 safely re-reads once then skips.
+    const listAll = h.client.watchQuery<any>(compiled.operations.ListItems!, { Page: { limit: 10 } })
+    const countOpen = h.client.watchQuery<any>(compiled.operations.CountItems!, { Where: { Status: { Eq: "OPEN" } } })
+    listAll.open(); countOpen.open()
+    await h.clock.tick()
+    listAll.close()
+    await h.clock.tick(10)
+    const beforeClose = h.reads("CountItems")
+    h.emit(makeItem("i1", { Status: "OPEN", HeartbeatAt: "t2", RecordVersion: 2 }))
+    await h.clock.tick(2500)
+    expect(h.reads("CountItems")).toBe(beforeClose + 1)
+    h.emit(makeItem("i1", { Status: "OPEN", HeartbeatAt: "t3", RecordVersion: 3 }))
+    await h.clock.tick(2500)
+    expect(h.reads("CountItems")).toBe(beforeClose + 1)
 
     h.client.dispose()
   })

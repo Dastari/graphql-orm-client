@@ -67,6 +67,16 @@ export function normalize(
   store.wrote(root, selections, data, effective.variables, false)
 }
 
+/** False when `stored` is newer than `incoming`. Versions that can't be compared accept the write. */
+export function versionAccepted(stored: unknown, incoming: unknown, compare: "decimal" | undefined): boolean {
+  if (compare === "decimal") {
+    const next = decimal(incoming), previous = decimal(stored)
+    return next === null || previous === null || next >= previous
+  }
+  if (typeof incoming !== "number" || typeof stored !== "number") return true
+  return incoming >= stored
+}
+
 /** False when the stored record is newer than the incoming one. Versions that can't be compared accept the write. */
 function accepts(
   record: StoredRecord,
@@ -75,14 +85,7 @@ function accepts(
   compare: "decimal" | undefined
 ): boolean {
   if (!versionField) return true
-  const incoming = value[versionField]
-  const stored = record.fields.get(versionField)
-  if (compare === "decimal") {
-    const next = decimal(incoming), previous = decimal(stored)
-    return next === null || previous === null || next >= previous
-  }
-  if (typeof incoming !== "number" || typeof stored !== "number") return true
-  return incoming >= stored
+  return versionAccepted(record.fields.get(versionField), value[versionField], compare)
 }
 
 /**
