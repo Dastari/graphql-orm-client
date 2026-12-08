@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.0-alpha.17 (2026-12-08)
+
+Install from the GitHub release archive:
+`pnpm add https://github.com/Dastari/graphql-orm-client/releases/download/v0.1.0-alpha.17/graphql-orm-client-0.1.0-alpha.17.tgz`.
+
+Regenerate (`graphql-orm-client generate`) to emit `listDeps` for grouped aggregate queries as well as lists/counts (`#127`). Existing `0.1.0-alpha.16` artifacts automatically gain primary-key exclusion and bounded unheld-event diffing on upgrade. No breaking changes; set `live: { listReread: "always" }` to restore unconditional re-reads globally.
+
+### Improved: skip redundant HTTP list, count, and aggregate re-reads on unheld `UPDATED` events and non-matching primary-key filters
+
+In `0.1.0-alpha.16`, `listDeps` skipped `UPDATED` re-reads only when the updated record was currently held by an open `@live` fragment, so count-only queries (0 held records), primary-key-filtered queries (`Where: { Id: { Eq: $id } }`), paginated lists (rows off page 1), and grouped aggregates still re-read over HTTP every `minRereadMs` on high-churn scalar heartbeats ([#127](https://github.com/Dastari/graphql-orm-client/issues/127)):
+
+- **Primary-key `Where` exclusion:** when a site's resolved `Where` constrains the entity's primary key field(s) via `Eq`/`eq` or `InList`/`inList`/`In`/`in` (directly or under `And`/`Or`, including composite keys and count-only or aggregate queries), events whose key values cannot match skip the HTTP re-read immediately without needing a stored prior snapshot.
+- **Bounded unheld shadow cache (`MAX_UNHELD_PER_TYPE = 2000`):** on active un-narrowed list streams, `LiveManager` maintains a bounded per-type LRU cache of last-seen carried scalar fields for unheld records (never written into `Store`, version-ordered, and cleared on stream close, non-replayed reconnect, restart, auth stop, or identity disposal). After an unheld record's first event on the stream (which still re-reads conservatively), repeated `UPDATED` heartbeats that leave all `Where`, `OrderBy`, `GroupBy`, and `Metrics` fields unchanged skip HTTP re-reads, while transitions in any referenced field trigger re-reads immediately.
+- **Grouped aggregate `listDeps`:** root `*Aggregate` queries whose arguments are limited to `Where`/`where`, `GroupBy`/`groupBy`, explicit `Metrics`/`metrics`, and `GroupLimit`/`groupLimit` now emit `listDeps` (`groupBy` and `metrics`) so unchanged-field heartbeats skip HTTP re-reads while changes to any `Where`, `GroupBy`, or `Metrics.Field` column still trigger re-reads. Aggregates without explicit `Metrics` remain conservative and always re-read.
+
 ## 0.1.0-alpha.16 (2026-12-08)
 
 Install from the GitHub release archive:
