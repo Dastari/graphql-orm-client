@@ -43,12 +43,14 @@ same order and with loaded pages kept. A count or generated aggregate of a live 
   - `@paged` keeps its page. `@connection` reads what's loaded, `live.maxRereadRows` (100) rows per request: offset in one request, keyset
     in up to `live.maxRereadPages` (10). Set `maxRereadRows` to the service's maximum page size. Past the bound it keeps the loaded tail
     and sets `QueryState.listRefreshTruncated`: show that on screen, because those rows may be stale.
-  - **Skipping unaffected `UPDATED` re-reads:** on regenerated modules, a root list or count query skips its automatic HTTP re-read on a
-    non-propagated, full `UPDATED` event for an already-held record when every field referenced by its `Where` and `OrderBy` arguments was
-    carried by the stream and unchanged since the query's last read (the record still updates in-place in the store). `CREATED`, `DELETED`,
-    `PROPAGATED`, thin, unheld, uncarried filter/sort fields, relation filters, `@follows`, aggregates and nested lists still re-read. Set
-    `live.listReread: "always"` to restore unconditional re-reads globally, or pass `listReread` per query (`watchQuery`, `loadQuery`,
-    `useQuery`, `usePagedQuery`).
+  - **Skipping unaffected list, count, and aggregate re-reads:** on regenerated modules, a root list, count, or grouped aggregate query
+    (with explicit `Metrics`) skips its automatic HTTP re-read when: (a) its `Where` filters the type's primary key (`Eq` / `InList`) and
+    the event is for another key, or (b) the event is a non-propagated, full `UPDATED` (on a held record in the store, or on an unheld
+    record already seen on the active list stream via a bounded per-type LRU cache) and every active field referenced by its `Where`,
+    `OrderBy`, `GroupBy`, and `Metrics` was carried by the stream and unchanged since the query's last read (held records still update
+    in-place in the store). `CREATED`, `DELETED`, `PROPAGATED`, thin, first-seen unheld events, uncarried filter/sort/group/metric fields,
+    relation filters, `@follows`, aggregates without explicit `Metrics`, and nested lists still re-read. Set `live.listReread: "always"` to
+    restore unconditional re-reads globally, or pass `listReread` per query (`watchQuery`, `loadQuery`, `useQuery`, `usePagedQuery`).
 - **Rate limit:** automatic reads are limited per query by `live.minRereadMs` (default 2000 ms, overridable per query via `minRereadMs` on
   `watchQuery`, `loadQuery`, `useQuery`, and `usePagedQuery` — useful for sidebar counts or high-churn lists): one at the start of a burst
   and one at the end, a read already running is followed by one more, and they wait while the page is hidden.

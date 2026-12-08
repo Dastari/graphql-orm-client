@@ -95,11 +95,14 @@ export type ListRereadPolicy = "affected" | "always"
 export interface LiveEventDetail {
   /** The event's target record NodeId, when identified. */
   readonly recordId?: string
+  /** Primary key field values of the event's target record, when complete. */
+  readonly keyValues?: Readonly<Record<string, unknown>>
   /**
-   * When the event is a non-propagated, full `UPDATED` on an already-stored held record
-   * (with no active optimistic layers and not restored from persistence): the scalar field
-   * names present in the store before the event, carried by the event payload, and unchanged
-   * after normalization. Undefined otherwise (list holders must re-read).
+   * When the event is a non-propagated, full `UPDATED` on a record whose prior scalar fields
+   * were known (either held in the store or cached from an earlier event on the active list
+   * stream, with no active optimistic layers and not restored from persistence): the scalar
+   * field names present before the event, carried by the event payload, and unchanged
+   * afterwards. Undefined otherwise (list holders must re-read unless excluded by primary key).
    */
   readonly unchangedFields?: ReadonlySet<string>
 }

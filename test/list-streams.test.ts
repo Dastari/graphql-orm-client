@@ -203,7 +203,7 @@ describe("R3 list streams", () => {
     expect(c.query.getState().hasMore).toBe(false)
     c.rows(["a", "b", "c", "d", "e", "f"])
     for (let poll = 0; poll < 3; poll++) {
-      const before = c.network.requests.length; c.emit(); await c.clock.tick(2000)
+      const before = c.network.requests.length; c.emit("f", "CREATED"); await c.clock.tick(2000)
       expect(c.network.requests.length - before).toBe(1)
     }
     expect(c.ids()).toHaveLength(6); expect(c.query.getState().listRefreshTruncated).toBe(false); c.client.dispose()

@@ -4,6 +4,7 @@ import {
   getNamedType,
   isAbstractType,
   isCompositeType,
+  isEnumType,
   isInputObjectType,
   isInterfaceType,
   isListType,
@@ -557,23 +558,25 @@ function buildListDependency(
   args: readonly ArgumentSpec[],
   pagingArgNames: ReadonlySet<string>,
   varDefaults: ReadonlyMap<string, unknown>,
-  conditions: readonly SelectionCondition[]
+  conditions: readonly SelectionCondition[],
+  aggregate: boolean
 ): ListDependency | null {
   const argDefs = new Map(fieldDef.args.map((arg) => [arg.name, arg]))
   const passed = new Map(args.map((arg) => [arg.name, arg]))
   let where: ArgumentSpec | undefined
   let orderBy: ArgumentSpec | undefined
+  let groupBy: ArgumentSpec | undefined
+  let metrics: ArgumentSpec | undefined
   let combinators: readonly string[] | undefined
 
   const classify = (argDef: GraphQLArgument, spec: ArgumentSpec | undefined): boolean => {
     const lower = argDef.name.toLowerCase()
     const named = getNamedType(argDef.type)
-    if (isPagingArg(argDef, pagingArgNames)) return true
     const schemaDefault = spec === undefined ? defaultValueOf(argDef) : undefined
+    const effective = spec ?? (schemaDefault !== undefined && schemaDefault !== null
+      ? { kind: "literal" as const, name: argDef.name, value: schemaDefault }
+      : undefined)
     if (lower === "where" && isInputObjectType(named)) {
-      const effective = spec ?? (schemaDefault !== undefined && schemaDefault !== null
-        ? { kind: "literal" as const, name: argDef.name, value: schemaDefault }
-        : undefined)
       if (effective) {
         where = effective
         const selfRefs = Object.values(named.getFields())
@@ -584,10 +587,20 @@ function buildListDependency(
       }
       return true
     }
+    if (aggregate) {
+      if (lower === "grouplimit" && isScalarType(named)) return true
+      if (lower === "groupby" && (isEnumType(named) || isScalarType(named))) {
+        if (effective) groupBy = effective
+        return true
+      }
+      if (lower === "metrics" && isInputObjectType(named)) {
+        if (effective) metrics = effective
+        return true
+      }
+      return spec === undefined && (schemaDefault === undefined || schemaDefault === null)
+    }
+    if (isPagingArg(argDef, pagingArgNames)) return true
     if ((lower === "orderby" || lower === "order") && isInputObjectType(named)) {
-      const effective = spec ?? (schemaDefault !== undefined && schemaDefault !== null
-        ? { kind: "literal" as const, name: argDef.name, value: schemaDefault }
-        : undefined)
       if (effective) orderBy = effective
       return true
     }
@@ -602,10 +615,14 @@ function buildListDependency(
     if (passed.has(def.name)) continue
     if (!classify(def, undefined)) return null
   }
+  // An aggregate without an explicit or defaulted Metrics argument may compute arbitrary server defaults.
+  if (aggregate && !metrics) return null
 
   const referencedVars = new Set<string>()
   if (where) collectSpecVariables(where, referencedVars)
   if (orderBy) collectSpecVariables(orderBy, referencedVars)
+  if (groupBy) collectSpecVariables(groupBy, referencedVars)
+  if (metrics) collectSpecVariables(metrics, referencedVars)
   const defaults: Record<string, unknown> = {}
   for (const name of referencedVars) {
     if (varDefaults.has(name)) defaults[name] = varDefaults.get(name)
@@ -613,6 +630,8 @@ function buildListDependency(
   return {
     ...(where ? { where } : {}),
     ...(orderBy ? { orderBy } : {}),
+    ...(groupBy ? { groupBy } : {}),
+    ...(metrics ? { metrics } : {}),
     ...(combinators ? { combinators } : {}),
     ...(Object.keys(defaults).length ? { defaults } : {}),
     ...(conditions.length ? { conditions } : {}),
@@ -667,12 +686,12 @@ export function listDependencies(
         ...(options.connection?.paging ?? []),
       ])
 
-      const recordSite = (itemType: GraphQLNamedType) => {
+      const recordSite = (itemType: GraphQLNamedType, aggregate = false) => {
         if (!atRoot || !isObjectType(itemType)) {
           markUnsafe(itemType)
           return
         }
-        const dep = buildListDependency(fieldDef, selection.args, pagingArgNames, varDefaults, nextConditions)
+        const dep = buildListDependency(fieldDef, selection.args, pagingArgNames, varDefaults, nextConditions, aggregate)
         if (!dep) {
           unsafe.add(itemType.name)
           return
@@ -688,7 +707,7 @@ export function listDependencies(
         const sourceField = hasBuckets ? (fields.SourceEntity ?? fields.sourceEntity) : undefined
         const sourceType = sourceField ? getNamedType(sourceField.type) : undefined
         if (sourceType && isObjectType(sourceType)) {
-          markUnsafe(sourceType)
+          recordSite(sourceType, true)
         } else if (type.name === "GraphqlAggregateResultRow") {
           const candidates = new Set<string>()
           const inputs = new Set(fieldDef.args.map((arg) => getNamedType(arg.type)).filter(isInputObjectType))
@@ -701,7 +720,7 @@ export function listDependencies(
             const nodeField = edgeType && isObjectType(edgeType) ? edgeType.getFields()[names.node] : undefined
             if (nodeField) candidates.add(getNamedType(nodeField.type).name)
           }
-          if (candidates.size === 1) markUnsafe(schema.getType([...candidates][0]!)!)
+          if (candidates.size === 1) recordSite(schema.getType([...candidates][0]!)!, true)
         } else {
           recordSite(type)
         }
